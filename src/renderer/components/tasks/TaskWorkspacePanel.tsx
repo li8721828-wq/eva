@@ -20,7 +20,7 @@ import {
   Target,
 } from 'lucide-react'
 import type { GoalStepAttempt, TaskArtifactItem, TaskRunSnapshot, TaskRunStatus, TaskStatus, TeamEvent } from '../../../shared/types/task'
-import type { ToolCall } from '../../../shared/types/conversation'
+import type { ChatMessage, ToolCall } from '../../../shared/types/conversation'
 import type { ActivePlan } from '../../../shared/types/active-plan'
 import { getModelInputBudgetTokens } from '../../../shared/constants'
 import { CodeEditor } from '@/components/editor/CodeEditor'
@@ -232,7 +232,24 @@ export function TaskWorkspacePanel({ onCompactChange }: { onCompactChange?: (com
   const taskIsRunning = !taskIsPaused && (liveExpertTask.isRunning || liveGoalTask.isRunning || snapshot?.status === 'running' || snapshot?.status === 'queued')
   const taskCanResume = Boolean(snapshot && (taskIsPaused || taskStatus === 'failed'))
   const taskCanCancel = Boolean(snapshot && !taskWasCancelled && !['completed', 'cancelled'].includes(taskStatus || ''))
-  const usageMessages = useMemo(() => messages.filter((message) => message.role === 'assistant' && message.usage), [messages])
+  const pagedHistory = useChatStore(s => Boolean(s.historyOffset))
+  const needsFullUsage = pagedHistory && rightPanelTab === 'tasks' && taskView === 'usage' && conversationInWorkspace
+  const [usageHistory, setUsageHistory] = useState<{ id: string; messages: ChatMessage[]; error?: string } | null>(null)
+  const persistedCount = currentConversation?.messageCount
+  useEffect(() => {
+    let active = true
+    setUsageHistory(null)
+    if (needsFullUsage && currentConversationId) {
+      void window.eva.conversation.load(currentConversationId).then(result => {
+        if (active) setUsageHistory({ id: currentConversationId, messages: result.messages.filter(message => Boolean(message.usage)) })
+      }, error => {
+        if (active) setUsageHistory({ id: currentConversationId, messages: [], error: String(error) })
+      })
+    }
+    return () => { active = false }
+  }, [needsFullUsage, currentConversationId, persistedCount])
+  const usageSource = needsFullUsage ? usageHistory?.id === currentConversationId ? usageHistory?.messages : undefined : messages
+  const usageMessages = useMemo(() => usageSource?.filter(message => message.role === 'assistant' && message.usage) ?? [], [usageSource])
   const usageTotals = useMemo(() => usageMessages.reduce((total, message) => ({
     prompt: total.prompt + (message.usage?.promptTokens || 0),
     completion: total.completion + (message.usage?.completionTokens || 0),
@@ -593,7 +610,7 @@ export function TaskWorkspacePanel({ onCompactChange }: { onCompactChange?: (com
             <p className="mt-1 text-xs leading-5 text-zinc-500">{t('Token, cache, and context information for this conversation.')}</p>
           </div>
 
-          {usageMessages.length === 0 ? (
+          {needsFullUsage && (!usageSource || usageHistory?.error) ? <p role="status">{usageHistory?.error ?? t('Loading…')}</p> : usageMessages.length === 0 ? (
             <div className="flex flex-col items-start py-8 text-sm leading-6 text-zinc-500">
               <BarChart3 className="mb-3 h-6 w-6 text-violet-300" />
               <p className="font-medium text-zinc-700">{t('No usage recorded yet')}</p>

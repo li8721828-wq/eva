@@ -1,3 +1,4 @@
+import type { HistoryWindow, ConversationHistory } from '../../shared/types/conversation'
 import type { ExecutionEngineConfig } from '../../shared/types/execution-engine'
 import { toolTargetPath } from '../../shared/tool-semantics'
 import fs from 'fs'
@@ -717,9 +718,10 @@ export function registerConversationHandlers(services?: ChatServices): DesktopCh
     IPC.CONVERSATION_LOAD,
     async (
       _event,
-      id: string
-    ): Promise<{ conversation: Conversation; messages: ChatMessage[] }> => {
-      return conversationLifecycle.load(id)
+      id: string,
+      window?: HistoryWindow
+    ): Promise<ConversationHistory> => {
+      return conversationLifecycle.load(id, window)
     }
   )
 
@@ -800,11 +802,14 @@ export function registerConversationHandlers(services?: ChatServices): DesktopCh
       resolvePendingGoalConfirmation(conversationId, false)
       let runner: AgentRunner | null = null
       let runtimeProcessId: string | null = null
+      let userMessageSaved = false
       let activeAgentIdentity: Pick<ChatStreamEvent, 'agentId' | 'agentName'> = {}
 
       const sendStreamEvent = (streamEvent: ChatStreamEvent): void => {
         if (isCurrentRun() && !win.isDestroyed()) {
-          win.webContents.send(IPC.CHAT_STREAM, { ...streamEvent, conversationId, ...activeAgentIdentity })
+          win.webContents.send(IPC.CHAT_STREAM, { ...streamEvent, conversationId, ...activeAgentIdentity,
+            ...(streamEvent.type === 'error' && !userMessageSaved ? { unsavedMessageId: payload.messageId } : {}),
+          })
         }
       }
       const send = (agentEvent: AgentEvent): void => sendStreamEvent(toChatStreamEvent(agentEvent))
@@ -931,6 +936,7 @@ export function registerConversationHandlers(services?: ChatServices): DesktopCh
           timestamp: Date.now(),
         }
         await convStore.addMessage(conversationId, { ...userChatMessage, images: persistableImages(referenceImages) })
+        userMessageSaved = true
         await convStore.updateConversation(conversationId, { executionStatus: 'running', executionUpdatedAt: Date.now() })
         win.webContents.send(IPC.CONVERSATION_CHANGED, conversationId)
 

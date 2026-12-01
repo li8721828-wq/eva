@@ -21,6 +21,24 @@ export interface ImplementationHandoff extends RequirementImplementation {
   agentId: string
 }
 
+export interface AcceptanceItem {
+  id: string
+  text: string
+  source: string
+  confirmation?: { note: string; evidenceId?: string; at: string }
+}
+
+export interface AcceptanceChange {
+  taskId: string
+  patchSha256: string
+  revision: number
+  itemId?: string
+  newCriterion?: string
+  confirm: boolean
+  note?: string
+  evidenceId?: string
+}
+
 export interface ImplementationReview {
   conversationId: string
   executionStatus?: string
@@ -29,5 +47,9 @@ export interface ImplementationReview {
   patchPath: string
   patchSha256: string
   truncated: boolean
-  acceptance: 'pending'
+  acceptance: 'pending' | 'reviewed'
+  taskId: string
+  revision: number
+  items: AcceptanceItem[]
+  evidence: Array<{ id: string; label: string; excerpt: string }>
 }

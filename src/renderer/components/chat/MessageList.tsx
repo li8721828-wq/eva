@@ -13,6 +13,7 @@ import { useAppStore } from '@/stores/use-app-store'
 import { useTaskStore } from '@/stores/use-task-store'
 import type { RequirementClarificationAnswer, RequirementRun } from '../../../shared/types/requirement-engineering'
 import { collapseToolHistoryMessages } from '@/lib/collapse-tool-history'
+import type { UserScrollIntent } from '@/lib/scroll-follow'
 import { useScrollRestoration } from '@/hooks/use-scroll-restoration'
 
 const PAGE_SIZE = 100
@@ -95,6 +96,12 @@ export function MessageList({ className }: MessageListProps) {
   const scrollFrameRef = useRef<number | null>(null)
   const forcedScrollFrameRef = useRef<number | null>(null)
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  const historyOffset = useChatStore(s => s.historyOffset) ?? 0
+  const loadingEarlier = useChatStore(s => s.loadingEarlier)
+  const loadEarlier = useChatStore(s => s.loadEarlier)
+  const loadingPreviousPage = useRef(false)
+  const historyGesture = useRef(false)
+  const anchor = useRef<{ conversation: string | null; first: string } | null>(null)
   const [scrollTop, setScrollTop] = useState(0)
   const [measuredHeights, setMeasuredHeights] = useState<Record<string, number>>({})
   const itemElementsRef = useRef(new Map<string, HTMLDivElement>())
@@ -104,8 +111,17 @@ export function MessageList({ className }: MessageListProps) {
   const [scrollIndicatorVisible, setScrollIndicatorVisible] = useState(false)
   const [scrollIndicator, setScrollIndicator] = useState<ScrollIndicator>({ top: 0, height: 100 })
 
+  const requestOlder = useRef<() => void>(() => {})
+  const onReaderGesture = useCallback((intent: UserScrollIntent) => {
+    historyGesture.current = intent === 'up'
+    if (historyGesture.current && scrollAreaRef.current && scrollAreaRef.current.scrollTop < 32) {
+      historyGesture.current = false
+      requestOlder.current()
+    }
+  }, [])
   const scrollController = useScrollRestoration({
     storageKey: CONVERSATION_SCROLL_STORAGE_KEY,
+    onReaderGesture,
   })
 
   const [awaitingClarification, setAwaitingClarification] = useState<RequirementRun | null>(null)
@@ -287,6 +303,10 @@ export function MessageList({ className }: MessageListProps) {
     scrollFrameRef.current = requestAnimationFrame(() => {
       scrollFrameRef.current = null
       processScroll()
+      if (historyGesture.current && scrollAreaRef.current && scrollAreaRef.current.scrollTop < 32) {
+        historyGesture.current = false
+        requestOlder.current()
+      }
     })
   }
 
@@ -294,6 +314,8 @@ export function MessageList({ className }: MessageListProps) {
   // virtualized again below, so a large Markdown response does not make all
   // of its neighbors expensive to render.
   useEffect(() => {
+    anchor.current = null
+    historyGesture.current = false
     setVisibleCount(PAGE_SIZE)
     setMeasuredHeights({})
   }, [currentConversationId])
@@ -319,8 +341,9 @@ export function MessageList({ className }: MessageListProps) {
     () => collapseToolHistoryMessages(messages.filter((message) => !liveProgressMessageIds.has(message.id))),
     [liveProgressMessageIds, messages],
   )
-  // Re-running a round replaces everything from its prompt onward, so only the
-  // newest reply can offer it; an older one would delete later turns.
+  useEffect(() => {
+    if (!renderableMessages.length && historyOffset && !loadingEarlier && !useChatStore.getState().error) void loadEarlier()
+  }, [renderableMessages.length, historyOffset, loadingEarlier, loadEarlier])
   const latestReplyMessageId = useMemo(
     () => [...renderableMessages].reverse().find((message) => message.role === 'assistant')?.id,
     [renderableMessages]
@@ -332,7 +355,27 @@ export function MessageList({ className }: MessageListProps) {
       : renderableMessages.slice(renderableMessages.length - visibleCount)
   }, [renderableMessages, visibleCount])
 
-  const hasMore = renderableMessages.length > visibleCount
+  const earlierCount = historyOffset + Math.max(0, renderableMessages.length - visibleCount)
+  const loadPreviousPage = async () => {
+    if (loadingPreviousPage.current || loadingEarlier || !earlierCount) return
+    loadingPreviousPage.current = true
+    try {
+      scrollController.notifyUserIntent('up')
+      anchor.current = visibleMessages[0] ? { conversation: currentConversationId, first: visibleMessages[0].id } : null
+      if (renderableMessages.length <= visibleCount) {
+        await loadEarlier()
+        const current = useChatStore.getState()
+        if (current.currentConversationId !== currentConversationId || current.historyOffset === historyOffset) {
+          anchor.current = null
+          return
+        }
+      }
+      setVisibleCount(count => count + PAGE_SIZE)
+    } finally {
+      loadingPreviousPage.current = false
+    }
+  }
+  useLayoutEffect(() => { requestOlder.current = () => { void loadPreviousPage() } })
   const renderItems = useMemo<RenderItem[]>(() => {
     return visibleMessages.map((message) => ({
       id: `message-${message.id}`,
@@ -464,6 +507,16 @@ export function MessageList({ className }: MessageListProps) {
     const previousMessageCount = previousMessageCountRef.current
     previousMessageCountRef.current = messages.length
     const latest = messages[messages.length - 1]
+    const saved = anchor.current
+    if (saved && saved.conversation === currentConversationId && scrollAreaRef.current) {
+      const index = renderItems.findIndex(item => item.message.id === saved.first)
+      if (index > 0) {
+        scrollAreaRef.current.scrollTop += itemLayout.offsets[index]
+        setScrollTop(scrollAreaRef.current.scrollTop)
+        anchor.current = null
+      }
+      return
+    }
 
     if (
       messages.length > previousMessageCount
@@ -483,6 +536,8 @@ export function MessageList({ className }: MessageListProps) {
   }, [
     currentConversationId,
     messages,
+    renderItems,
+    itemLayout,
     resumeFollowingLatestMessage,
     scrollController.isFollowing,
     scrollToBottom,
@@ -546,13 +601,14 @@ export function MessageList({ className }: MessageListProps) {
         )}
       >
         {/* Load more button for long conversations */}
-        {hasMore && (
+        {earlierCount > 0 && (
           <div className="flex justify-center py-2">
             <button
-              onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+              disabled={loadingEarlier}
+              onClick={() => void loadPreviousPage()}
               className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm text-zinc-500 hover:bg-zinc-50 transition-all duration-200"
             >
-              Load earlier messages ({renderableMessages.length - visibleCount} more)
+              {language === 'zh' ? '加载更早的消息' : language === 'ja' ? '以前のメッセージを表示' : 'Load earlier messages'} ({earlierCount})
             </button>
           </div>
         )}

@@ -590,20 +590,53 @@ describe('chat stream state', () => {
       conversations: [],
       messages: [
         { id: 'older-answer', conversationId: 'foreground', role: 'assistant', content: '上一轮的结论', timestamp: 1 },
-        { id: 'failed-prompt', conversationId: 'foreground', role: 'user', content: '分析这份规格', timestamp: 2, attachments: [attachment] },
+        { id: 'failed-prompt', conversationId: 'foreground', role: 'user', content: '分析这份规格', timestamp: 2, attachments: [attachment], quotedMessage: { messageId: 'origin', role: 'user', content: 'context' }, attachedSkillName: 'weekly' },
         { id: 'failed-answer', conversationId: 'foreground', role: 'assistant', content: '本次回复未完成：无法连接模型服务。', timestamp: 3 },
       ],
     })
 
     await useChatStore.getState().regenerateFromMessage('failed-answer')
 
-    // Only the retried round is removed, so the retry replays the same request.
-    expect(deleteFrom).toHaveBeenCalledWith('foreground', 'failed-prompt')
-    expect(send).toHaveBeenCalledWith('foreground', '分析这份规格', undefined, [], [attachment], undefined, expect.any(String), undefined)
-    const messageIds = useChatStore.getState().messages.map((message) => message.id)
-    expect(messageIds[0]).toBe('older-answer')
-    expect(messageIds).not.toContain('failed-prompt')
-    expect(messageIds).not.toContain('failed-answer')
+    expect(deleteFrom).not.toHaveBeenCalled()
+    expect(send).toHaveBeenCalledWith('foreground', '分析这份规格', undefined, [], [attachment], expect.objectContaining({ messageId: 'origin' }), expect.any(String), 'weekly')
+    expect(useChatStore.getState().messages.map(message => message.id)).toEqual(['older-answer', 'failed-prompt', 'failed-answer', expect.any(String)])
+
+  })
+
+  it('restores the entire draft only to the conversation that owns it', async () => {
+    vi.stubGlobal('window', { eva: { conversation: { load: async (id: string) => ({ conversation: { id }, messages: [], offset: 0 }) }, task: { getSnapshot: async () => null } } })
+    const draft = { inputText: 'draft', referenceImages: [{ name: 'A.png' }], documentAttachments: [{ name: 'A.md' }], attachedSkill: { name: 'skill' }, quotedMessage: { messageId: 'A' } }
+    useChatStore.setState({ drafts: {}, ...draft } as never)
+    await useChatStore.getState().selectConversation('second')
+    expect(useChatStore.getState()).toMatchObject({ inputText: '', referenceImages: [], documentAttachments: [], attachedSkill: null, quotedMessage: null })
+    useChatStore.getState().setInputText('other')
+    await useChatStore.getState().selectConversation('foreground')
+    expect(useChatStore.getState()).toMatchObject(draft)
+  })
+
+  it('keeps the original answer and an unrelated draft when regeneration fails', async () => {
+    const send = vi.fn().mockRejectedValue(new Error('offline'))
+    vi.stubGlobal('window', { eva: { chat: { send } } })
+    const messages = [
+      { id: 'prompt', conversationId: 'foreground', role: 'user' as const, content: 'first', timestamp: 1 },
+      { id: 'answer', conversationId: 'foreground', role: 'assistant' as const, content: 'original', timestamp: 2 },
+    ]
+    useChatStore.setState({ conversations: [], messages, inputText: 'unsent' })
+    await useChatStore.getState().regenerateFromMessage('answer')
+    expect(useChatStore.getState().messages).toEqual(messages)
+    expect(useChatStore.getState().inputText).toBe('unsent')
+  })
+
+  it('paginates by the returned storage cursor and deduplicates before prepending', async () => {
+    const row = (id: string) => ({ id, conversationId: 'history', role: 'user', content: id, timestamp: 0 })
+    const load = vi.fn().mockResolvedValueOnce({ conversation: { id: 'history' }, offset: 2, messages: [row('c')] })
+      .mockResolvedValueOnce({ conversation: { id: 'history' }, offset: 0, messages: [row('a'), row('b'), row('c')] })
+    vi.stubGlobal('window', { eva: { conversation: { load }, task: { getSnapshot: async () => null } } })
+    await useChatStore.getState().selectConversation('history')
+    await useChatStore.getState().loadEarlier()
+    expect(load.mock.calls).toEqual([['history', {}], ['history', { before: 2 }]])
+    expect(useChatStore.getState().messages.map(row => row.id)).toEqual(['a', 'b', 'c'])
+    expect(useChatStore.getState().historyOffset).toBe(0)
   })
 
   it('carries the picked skill on the one request it was chosen for', async () => {

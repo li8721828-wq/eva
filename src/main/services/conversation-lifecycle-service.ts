@@ -1,3 +1,4 @@
+import type { HistoryWindow, ConversationHistory } from '../../shared/types/conversation'
 import type { ChatMessage, Conversation } from '../../shared/types/conversation'
 import type { StorageManager } from '../storage'
 import { ensureProviderPricing } from './supplier-pricing-service'
@@ -58,10 +59,14 @@ export class ConversationLifecycleService {
     return conversation
   }
 
-  async load(id: string): Promise<{ conversation: Conversation; messages: ChatMessage[] }> {
+  async load(id: string, window?: HistoryWindow): Promise<ConversationHistory> {
     const conversation = await this.storage.conversations.getConversation(id)
     if (!conversation) throw new Error(`Conversation ${id} not found`)
-    const storedMessages = await this.storage.conversations.getMessages(id)
+    for (const cursor of [window?.before, window?.from]) {
+      if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0)) throw new Error('历史分页位置无效。')
+    }
+    const page = window && await this.storage.conversations.getMessageWindow(id, window.before, window.from)
+    const storedMessages = page?.messages ?? await this.storage.conversations.getMessages(id)
     const providerIds = Array.from(new Set(storedMessages
       .filter((message) => message.usage && message.providerId)
       .map((message) => message.providerId)
@@ -70,7 +75,7 @@ export class ConversationLifecycleService {
     const messages = storedMessages.map((message) => message.usage
       ? { ...message, usage: hydrateUsagePricing(message.providerId, message.model, message.usage) }
       : message)
-    return { conversation, messages }
+    return { conversation, messages, ...(page && { offset: page.offset }) }
   }
 
   async update(id: string, data: UpdateConversationInput): Promise<Conversation | null> {

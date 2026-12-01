@@ -36,6 +36,7 @@ interface GestureBinding {
 }
 
 export interface ScrollRestorationOptions {
+  onReaderGesture?: (intent: UserScrollIntent) => void
   /** localStorage key for the saved offsets map. */
   storageKey: string
   /** Maximum number of conversations whose offset we keep on disk. */
@@ -91,6 +92,7 @@ const DEFAULTS = {
 }
 
 export function useScrollRestoration(options: ScrollRestorationOptions): ScrollRestorationController {
+  const onReaderGesture = options.onReaderGesture
   const storageKey = options.storageKey
   const maxSaved = options.maxSaved ?? DEFAULTS.maxSaved
   const followThreshold = options.followThreshold ?? DEFAULTS.followThreshold
@@ -265,7 +267,9 @@ export function useScrollRestoration(options: ScrollRestorationOptions): ScrollR
 
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY === 0 || isNestedScroll(event.target)) return
-      notifyUserIntent(intentFromWheelDelta(event.deltaY))
+      const intent = intentFromWheelDelta(event.deltaY)
+      notifyUserIntent(intent)
+      onReaderGesture?.(intent)
     }
 
     const onTouchStart = (event: TouchEvent) => {
@@ -280,14 +284,16 @@ export function useScrollRestoration(options: ScrollRestorationOptions): ScrollR
       touchAnchorYRef.current = y
       if (Math.abs(delta) < 4 || isNestedScroll(event.target)) return
       // Dragging the finger down walks the reader back up the transcript.
-      notifyUserIntent(delta > 0 ? 'up' : 'down')
+      const intent = delta > 0 ? 'up' : 'down'
+      notifyUserIntent(intent)
+      onReaderGesture?.(intent)
     }
 
     element.addEventListener('wheel', onWheel, { passive: true })
     element.addEventListener('touchstart', onTouchStart, { passive: true })
     element.addEventListener('touchmove', onTouchMove, { passive: true })
     gestureBindingRef.current = { element, onWheel, onTouchStart, onTouchMove }
-  }, [detachGestureListeners, notifyUserIntent])
+  }, [detachGestureListeners, notifyUserIntent, onReaderGesture])
 
   useEffect(() => () => detachGestureListeners(), [detachGestureListeners])
 

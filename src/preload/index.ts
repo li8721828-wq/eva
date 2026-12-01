@@ -1,3 +1,4 @@
+import type { HistoryWindow, ConversationHistory } from '../shared/types/conversation'
 import { contextBridge, ipcRenderer, IpcRendererEvent, webUtils } from 'electron'
 import { IPC } from '../shared/ipc-channels'
 import type { AgentConfig } from '../shared/types/agent'
@@ -23,7 +24,7 @@ import type { RuntimeKernelAuditRecord, RuntimeKernelSnapshot } from '../shared/
 import type { ActivePlan } from '../shared/types/active-plan'
 import type { NetworkConfig, NetworkTestResult } from '../shared/types/network'
 import type { RequirementDocument, RequirementProgress, RequirementRun, SubmitClarificationAnswersInput, SubmitCodingInput, SubmitDslInput, SubmitHostVerificationInput, SubmitRequirementInput, SubmitRequirementModelingInput, SubmitSpecificationInput, SubmitSpecificationResolutionInput } from '../shared/types/requirement-engineering'
-import type { ImplementRequirementInput, ImplementationHandoff, ImplementationReview } from '../shared/types/requirement-implementation'
+import type { AcceptanceChange, ImplementRequirementInput, ImplementationHandoff, ImplementationReview } from '../shared/types/requirement-implementation'
 import type { AgentTokenEstimate } from '../shared/types/agent-token-estimate'
 import type { McpServerConfig, McpServerState } from '../shared/types/mcp'
 import type { SkillInventory, SkillRootKind } from '../shared/types/skill'
@@ -68,7 +69,7 @@ export interface EvaAPI {
     list(): Promise<Conversation[]>
     create(data: Partial<Conversation>): Promise<Conversation>
     delete(id: string): Promise<void>
-    load(id: string): Promise<{ conversation: Conversation; messages: ChatMessage[] }>
+    load(id: string, window?: HistoryWindow): Promise<ConversationHistory>
     update(id: string, data: Partial<Pick<Conversation, 'title' | 'titleSource' | 'agentId' | 'archived' | 'permissionLevel' | 'fileAccessGrants' | 'multiDimensionalIndexEnabled' | 'symposium' | 'executionStatusAcknowledgedAt'>>): Promise<void>
     updateMessage(conversationId: string, messageId: string, data: Partial<Pick<ChatMessage, 'favorited'>>): Promise<void>
     deleteMessagesFrom(conversationId: string, messageId: string): Promise<void>
@@ -321,6 +322,7 @@ export interface EvaAPI {
     dsl(input: SubmitDslInput): Promise<RequirementRun>
     coding(input: SubmitCodingInput): Promise<RequirementRun>
     implement(input: ImplementRequirementInput): Promise<ImplementationHandoff>
+    saveAcceptance(input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>, change: AcceptanceChange): Promise<ImplementationReview>
     reviewImplementation(input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>): Promise<ImplementationReview>
     verifyHost(input: SubmitHostVerificationInput): Promise<RequirementRun>
     resolveSpec(input: SubmitSpecificationResolutionInput): Promise<RequirementRun>
@@ -366,7 +368,7 @@ const evaAPI: EvaAPI = {
     list: () => ipcRenderer.invoke(IPC.CONVERSATION_LIST),
     create: (data) => ipcRenderer.invoke(IPC.CONVERSATION_CREATE, data),
     delete: (id) => ipcRenderer.invoke(IPC.CONVERSATION_DELETE, id),
-    load: (id) => invokeContract(IPC.CONVERSATION_LOAD, id),
+    load: (id, window) => invokeContract(IPC.CONVERSATION_LOAD, id, window),
     update: (id, data) => ipcRenderer.invoke(IPC.CONVERSATION_UPDATE, id, data),
     updateMessage: (conversationId, messageId, data) => ipcRenderer.invoke(IPC.CONVERSATION_MESSAGE_UPDATE, conversationId, messageId, data),
     deleteMessagesFrom: (conversationId, messageId) => ipcRenderer.invoke(IPC.CONVERSATION_MESSAGES_DELETE_FROM, conversationId, messageId),
@@ -655,6 +657,7 @@ const evaAPI: EvaAPI = {
     dsl: (input) => invokeContract(IPC.REQUIREMENT_DSL_SUBMIT, input),
     coding: (input) => invokeContract(IPC.REQUIREMENT_CODING_SUBMIT, input),
     implement: (input) => invokeContract(IPC.REQUIREMENT_IMPLEMENT, input),
+    saveAcceptance: (input, change) => invokeContract(IPC.REQUIREMENT_ACCEPTANCE_SAVE, input, change),
     reviewImplementation: (input) => invokeContract(IPC.REQUIREMENT_IMPLEMENT_REVIEW, input),
     verifyHost: (input) => invokeContract(IPC.REQUIREMENT_HOST_VERIFY, input),
     resolveSpec: (input) => invokeContract(IPC.REQUIREMENT_SPECIFICATION_RESOLUTION, input),

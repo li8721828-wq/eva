@@ -103,7 +103,7 @@ it('reuses a handoff only for the same requirement and current source snapshot, 
   const conversations = new ConversationStore(path.join(f.root, 'conversations'))
   const parent = await conversations.createConversation({ title: 'Approval', agentId: 'fixture', mode: 'normal', workspaceId: 'project', workspacePath: f.source, permissionLevel: 'full-access' })
   const service = new RequirementImplementationService({ conversations } as never, f.owned)
-  const input = { parent, runId: randomUUID(), title: '订单审批', mode: 'confirmed' as const, businessHash: 'requirements-v1', documents: [{ title: '需求', content: '达到十万元需双签。' }] }
+  const input = { parent, runId: randomUUID(), title: '订单审批', mode: 'confirmed' as const, businessHash: 'requirements-v1', documents: [{ title: '需求', content: 'AC-001 达到十万元需双签。' }] }
   const first = await service.prepare(input)
   const same = await service.prepare({ ...input, existing: first })
   expect(same.taskId).toBe(first.taskId)
@@ -116,7 +116,10 @@ it('reuses a handoff only for the same requirement and current source snapshot, 
   await fs.writeFile(path.join(first.worktreePath, 'new-code.ts'), Buffer.from([0x2f, 0x2f, 0x20, 0xe9, 0x0a]))
   await conversations.updateConversation(first.conversationId, { executionStatus: 'running' })
   await conversations.updateConversation(first.conversationId, { executionStatus: 'completed' })
+  await conversations.addMessage(first.conversationId, { id: 'verification', role: 'assistant', content: 'fixture', timestamp: 1,
+    toolCalls: [{ id: 'check', name: 'terminal', arguments: { command: 'test' }, result: 'boundary passed' }] })
   const review = await service.review(first, parent.id, input.runId)
+  expect(review.evidence[0].excerpt).toBe('boundary passed')
   expect(review.files).toContain('new-code.ts')
   expect(review.executionStatus).toBe('completed')
   expect(review.acceptance).toBe('pending')
@@ -124,6 +127,14 @@ it('reuses a handoff only for the same requirement and current source snapshot, 
   expect(digest(savedPatch)).toBe(review.patchSha256)
   expect(savedPatch.includes(Buffer.from([0xe9]))).toBe(true)
   expect((await service.reviewFromImplementation(first.taskId, first.conversationId, input.runId)).acceptance).toBe('pending')
+  const change = { revision: review.revision, taskId: first.taskId, patchSha256: review.patchSha256, itemId: review.items[0].id, confirm: true, note: '核对了金额边界与双签结果' }
+  await expect(service.review(first, parent.id, input.runId, { ...change, note: '' })).rejects.toThrow('验证依据')
+  const confirmed = await service.reviewFromImplementation(first.taskId, first.conversationId, input.runId, { ...change, evidenceId: review.evidence[0].id })
+  expect(confirmed.acceptance).toBe('reviewed')
+  await expect(service.review(first, parent.id, input.runId, change)).rejects.toThrow('已更新')
+  expect((await service.review(first, parent.id, input.runId)).items[0].confirmation?.note).toBe(change.note)
+  await fs.writeFile(path.join(first.worktreePath, 'new-code.ts'), 'different patch')
+  expect((await service.review(first, parent.id, input.runId)).acceptance).toBe('pending')
   await fs.writeFile(path.join(f.source, 'service.ts'), 'export const value = "new source"\n')
   const changed = await service.prepare({ ...input, existing: first })
   expect(changed.taskId).not.toBe(first.taskId)

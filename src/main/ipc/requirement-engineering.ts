@@ -6,7 +6,7 @@ import type { StorageManager } from '../storage'
 import type { SubmitClarificationAnswersInput, SubmitCodingInput, SubmitDslInput, SubmitHostVerificationInput, SubmitRequirementInput, SubmitRequirementModelingInput, SubmitSpecificationInput, SubmitSpecificationResolutionInput } from '../../shared/types/requirement-engineering'
 import { RequirementEngineeringService } from '../services/requirement-engineering-service'
 import type { DesktopChatStarter } from '../services/desktop-chat-starter'
-import type { ImplementRequirementInput } from '../../shared/types/requirement-implementation'
+import type { AcceptanceChange, ImplementRequirementInput } from '../../shared/types/requirement-implementation'
 
 export function registerRequirementEngineeringHandlers(providers: ProviderRegistry, projectIndex: ProjectIndexService | undefined, storage: StorageManager, startDesktopChat?: DesktopChatStarter): void {
   const service = new RequirementEngineeringService(providers, projectIndex, { storage })
@@ -17,6 +17,7 @@ export function registerRequirementEngineeringHandlers(providers: ProviderRegist
     await startDesktopChat(event.sender, { conversationId: handoff.conversationId, messageId: handoff.messageId, message: handoff.message, agentId: handoff.agentId })
     return handoff
   })
+  ipcMain.handle(IPC.REQUIREMENT_ACCEPTANCE_SAVE, async (_event, input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>, change: AcceptanceChange) => service.reviewImplementation(input, change))
   ipcMain.handle(IPC.REQUIREMENT_IMPLEMENT_REVIEW, async (_event, input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>) => service.reviewImplementation(input))
   ipcMain.handle(IPC.REQUIREMENT_RUN_SUBMIT, async (event, input: SubmitRequirementInput) => {
     return service.submit(input, (progress) => event.sender.send(IPC.REQUIREMENT_PROGRESS, progress))

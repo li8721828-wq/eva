@@ -107,6 +107,7 @@ export const IPC = {
   REQUIREMENT_DSL_SUBMIT: 'requirement:dsl-submit',
   REQUIREMENT_CODING_SUBMIT: 'requirement:coding-submit',
   REQUIREMENT_IMPLEMENT: 'requirement:implement',
+  REQUIREMENT_ACCEPTANCE_SAVE: 'requirement:acceptance-save',
   REQUIREMENT_IMPLEMENT_REVIEW: 'requirement:implementation-review',
   REQUIREMENT_HOST_VERIFY: 'requirement:host-verify',
   REQUIREMENT_SPECIFICATION_RESOLUTION: 'requirement:specification-resolution',

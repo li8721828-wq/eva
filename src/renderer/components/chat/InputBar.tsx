@@ -261,9 +261,8 @@ export function InputBar({ className }: InputBarProps) {
       }
       try {
         await window.eva.symposium.continue({ conversationId: currentConversation.id, content: inputText.trim() })
-        setInputText('')
-        setQuotedMessage(null)
-        setAttachedSkill(null)
+        useChatStore.getState().updateDraft(currentConversation.id, draft => draft.inputText === inputText
+          ? { inputText: '', quotedMessage: null, attachedSkill: null } : {})
       } catch (error) {
         setError(error instanceof Error ? error.message : 'Could not continue the Symposium.')
       }
@@ -285,6 +284,7 @@ export function InputBar({ className }: InputBarProps) {
       let requirementConversationId: string | null = null
       try {
         const conversation = currentConversation || await createConversation()
+        if (useChatStore.getState().currentConversationId !== conversation.id) return
         requirementConversationId = conversation.id
         addMessage({ id: crypto.randomUUID(), conversationId: conversation.id, role: 'user', content: inputText.trim(), timestamp: Date.now() })
         setInputText('')
@@ -316,6 +316,7 @@ export function InputBar({ className }: InputBarProps) {
       let requirementConversationId: string | null = null
       try {
         const conversation = currentConversation || await createConversation()
+        if (useChatStore.getState().currentConversationId !== conversation.id) return
         requirementConversationId = conversation.id
         const generator = dslMatch[1]?.toLowerCase()
         addMessage({ id: crypto.randomUUID(), conversationId: conversation.id, role: 'user', content: generator ? `/dsl ${generator}` : '/dsl', timestamp: Date.now() })
@@ -343,6 +344,7 @@ export function InputBar({ className }: InputBarProps) {
       let requirementConversationId: string | null = null
       try {
         const conversation = currentConversation || await createConversation()
+        if (useChatStore.getState().currentConversationId !== conversation.id) return
         requirementConversationId = conversation.id
         addMessage({ id: crypto.randomUUID(), conversationId: conversation.id, role: 'user', content: '/spec', timestamp: Date.now() })
         setInputText('')
@@ -369,6 +371,7 @@ export function InputBar({ className }: InputBarProps) {
       let requirementConversationId: string | null = null
       try {
         const conversation = currentConversation || await createConversation()
+        if (useChatStore.getState().currentConversationId !== conversation.id) return
         requirementConversationId = conversation.id
         addMessage({
           id: crypto.randomUUID(),
@@ -399,6 +402,7 @@ export function InputBar({ className }: InputBarProps) {
           .find(run => (run.interactionConversationId ?? run.conversationId) === currentConversation.id && run.status === 'awaiting-materials' && Boolean(run.pendingMaterials?.length))
       } catch (error) { setError(error instanceof Error ? error.message : '读取需求运行失败。'); return }
     }
+    if (useChatStore.getState().currentConversationId !== currentConversationId) return
     const requirementMatch = inputText.trim().match(/^\/requirement(?:\s+([\s\S]*))?$/i) || (simulationRun ? ['', ''] : null)
     if (requirementMatch) {
       if (referenceImages.length > 0) {
@@ -408,6 +412,7 @@ export function InputBar({ className }: InputBarProps) {
       let requirementConversationId: string | null = null
       try {
         const conversation = currentConversation || await createConversation()
+        if (useChatStore.getState().currentConversationId !== conversation.id) return
         requirementConversationId = conversation.id
         addMessage({
           id: crypto.randomUUID(),
@@ -443,6 +448,7 @@ export function InputBar({ className }: InputBarProps) {
       const goal = inputText.trim()
       if (!goal) return
       const conversation = currentConversation || await createConversation(undefined, 'expert')
+      if (useChatStore.getState().currentConversationId !== conversation.id) return
       addMessage({
         id: crypto.randomUUID(),
         conversationId: conversation.id,

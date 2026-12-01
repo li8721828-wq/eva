@@ -9,6 +9,17 @@ export type ConversationPermissionLevel = 'workspace' | 'granted-folders' | 'ful
 export type ConversationExecutionStatus = 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
 export type ConversationTitleSource = 'auto' | 'manual' | 'system'
 
+export interface HistoryWindow {
+  before?: number
+  from?: number
+}
+
+export interface ConversationHistory {
+  conversation: Conversation
+  messages: ChatMessage[]
+  offset?: number
+}
+
 export interface ChatMessageReference {
   messageId: string
   role: 'user' | 'assistant'
@@ -305,6 +316,8 @@ export interface AskUserRequest {
 }
 
 export interface ChatStreamEvent {
+  /** Original draft when setup failed before the user message was acknowledged. */
+  unsavedMessageId?: string
   reasoningSource?: 'provider-response'
   nativeEvent?: NativeAgentEvent
   /** The conversation that owns this stream event. */

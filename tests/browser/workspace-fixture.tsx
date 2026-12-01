@@ -16,6 +16,7 @@ const unsubscribe = () => () => {}
 const project = { id: 'project', name: '订单服务', path: 'D:/demo/orders', createdAt: 1, updatedAt: 1 }
 const conversation = { id: 'current', title: '订单退款与幂等处理', agentId: 'demo', mode: 'normal' as const, workspaceId: project.id, workspacePath: project.path, createdAt: 1, updatedAt: 1, messageCount: 2 }
 let implementationChild: any
+const fixtureReview = { conversationId: 'implementation-child', executionStatus: 'completed', files: ['src/Approval.java', 'src/ApprovalTest.java'], patch: 'diff --git a/src/Approval.java b/src/Approval.java\n+actual change', patchPath: 'D:/demo/implementation/review.patch', patchSha256: 'fixture', truncated: false, acceptance: 'pending', taskId: 'implementation-task', revision: 0, items: [{ id: 'ac1', text: '审批通过后可查看结果', source: '需求' }], evidence: [{ id: 'call', label: '测试命令 · 已返回', excerpt: '1 passed' }] }
 const writes: unknown[] = []
 let specDraft: RequirementRun | undefined
 let chatListener: ((event: unknown, payload: ChatStreamEvent) => void) | undefined
@@ -40,7 +41,16 @@ const api: Record<string, unknown> = {
   conversation: {
     onChanged: unsubscribe,
     list: async () => [conversation, ...(implementationChild ? [implementationChild] : [])],
-    load: async (id: string) => ({ conversation: id === implementationChild?.id ? implementationChild : conversation, messages: [] }),
+    load: async (id: string, window?: { before?: number }) => {
+      if (id === 'paged') {
+        const end = window?.before ?? 204
+        const offset = Math.max(0, end - 100)
+        return { conversation: { ...conversation, id, messageCount: 204 }, offset, messages: Array.from({ length: end - offset }, (_, index) => ({
+          id: 'paged-' + (offset + index), conversationId: id, timestamp: offset + index, role: 'user', content: '历史消息 ' + (offset + index),
+        })) }
+      }
+      return { conversation: id === implementationChild?.id ? implementationChild : conversation, messages: [] }
+    },
     update: async () => undefined,
   }, terminal: { onPanelVisibility: unsubscribe },
   task: { onStream: unsubscribe, getSnapshot: async (id: string) => {
@@ -61,7 +71,11 @@ const api: Record<string, unknown> = {
     },
     reviewImplementation: async (input: any) => {
       testWindow.fixtureImplementationReview = input
-      return { conversationId: 'implementation-child', executionStatus: 'completed', files: ['src/Approval.java', 'src/ApprovalTest.java'], patch: 'diff --git a/src/Approval.java b/src/Approval.java\n+actual change', patchPath: 'D:/demo/implementation/review.patch', patchSha256: 'fixture', truncated: false, acceptance: 'pending' }
+      return fixtureReview
+    },
+    saveAcceptance: async (_input: unknown, change: any) => {
+      testWindow.fixtureAcceptanceChange = change
+      return { ...fixtureReview, revision: 1, acceptance: 'reviewed', items: [{ ...fixtureReview.items[0], confirmation: { evidenceId: change.evidenceId, note: '', at: 'fixture' } }] }
     },
     listRuns: async (id?: string) => specDraft && (!id || id === specDraft.conversationId || id === specDraft.interactionConversationId) ? [specDraft] : [],
     resolveSpec: async (input: SubmitSpecificationResolutionInput) => { testWindow.fixtureSpecAnswer = input; specDraft = undefined },

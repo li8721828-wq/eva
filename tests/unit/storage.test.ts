@@ -228,6 +228,23 @@ describe('ConversationStore', () => {
     expect(messages[1].content).toBe('Hi!')
   })
 
+  it('preserves the tail page after a transient read failure and retries safely', async () => {
+    const { id } = await store.createConversation({ title: 'Tail', agentId: '', mode: 'normal', workspacePath: '' })
+    const row = { id: 'one', role: 'user' as const, content: 'first', timestamp: 1 }
+    await store.addMessage(id, row)
+    const originalRead = fs.readFileSync
+    const read = vi.spyOn(fs, 'readFileSync').mockImplementation((...args) => {
+      if (String(args[0]).endsWith('page-000001.json')) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return originalRead(...args)
+    })
+    try {
+      await expect(store.addMessage(id, { ...row, id: 'two' })).rejects.toThrow('busy')
+    } finally { read.mockRestore() }
+    expect((await store.getMessages(id)).map(message => message.id)).toEqual(['one'])
+    await store.addMessage(id, { ...row, id: 'two' })
+    expect((await store.getMessages(id)).map(message => message.id)).toEqual(['one', 'two'])
+  })
+
   it('should support message pagination', async () => {
     const conv = await store.createConversation({
       title: 'Pagination',
@@ -266,6 +283,10 @@ describe('ConversationStore', () => {
     expect(pageIndex.pages.map((page: { count: number }) => page.count)).toEqual([100, 1])
     expect((await store.getMessages(conv.id, { offset: 99, limit: 2 })).map((message) => message.id)).toEqual(['paged-99', 'paged-100'])
     expect((await store.getRecentMessages(conv.id, 2)).map((message) => message.id)).toEqual(['paged-99', 'paged-100'])
+
+    const latest = await store.getMessageWindow(conv.id)
+    expect([latest.offset, latest.messages.length]).toEqual([1, 100])
+    expect((await store.getMessageWindow(conv.id, latest.offset)).messages.map(row => row.id)).toEqual(['paged-0'])
 
     const legacy = await store.createConversation({
       title: 'Legacy messages', agentId: '', mode: 'normal', workspacePath: '',

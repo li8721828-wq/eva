@@ -1,10 +1,11 @@
+import { acceptanceItems, implementationEvidence } from './implementation-acceptance'
 import { app } from 'electron'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type { StorageManager } from '../storage'
 import type { Conversation } from '../../shared/types/conversation'
-import type { ImplementationHandoff, ImplementationReview, RequirementImplementation } from '../../shared/types/requirement-implementation'
+import type { AcceptanceChange, AcceptanceItem, ImplementationHandoff, ImplementationReview, RequirementImplementation } from '../../shared/types/requirement-implementation'
 import { ImplementationWorktree } from './implementation-worktree'
 import { rmsdPath } from './rmsd-path'
 import { writeFileAtomicAsync, writeTextAtomicAsync } from '../storage/atomic-file'
@@ -16,6 +17,7 @@ interface ImplementationRecord extends ImplementationHandoff {
   businessHash: string
   sourceFingerprint: string
   directory: string
+  criteria?: AcceptanceItem[]
   metadataRelative: string
 }
 export interface ImplementationInput {
@@ -25,10 +27,12 @@ export interface ImplementationInput {
   mode: RequirementImplementation['mode']
   businessHash: string
   documents: Array<{ title: string; content: string }>
+  criteriaDocuments?: ImplementationInput['documents']
   existing?: RequirementImplementation
 }
 
 export class RequirementImplementationService {
+  private readonly reviewing = new Set<string>()
   private readonly worktrees: ImplementationWorktree
   constructor(private readonly storage: StorageManager, private readonly root = path.join(app.getPath('userData'), 'requirement-implementations')) {
     this.worktrees = new ImplementationWorktree(root)
@@ -94,12 +98,23 @@ export class RequirementImplementationService {
       parentConversationId: input.parent.id, runId: input.runId, businessHash: input.businessHash, sourceFingerprint: tree.sourceFingerprint,
       directory: tree.directory, metadataRelative: path.relative(tree.directory, metadata),
       messageId: randomUUID(), message, agentId: child.agentId,
+      criteria: acceptanceItems(input.criteriaDocuments ?? input.documents),
     }
     await writeTextAtomicAsync(await rmsdPath(this.root, path.join(this.root, taskId, 'task.json')), JSON.stringify(record, null, 2))
     return record
   }
 
-  async review(implementation: RequirementImplementation, parentConversationId: string, runId: string): Promise<ImplementationReview> {
+  async review(implementation: RequirementImplementation, parentConversationId: string, runId: string, change?: AcceptanceChange): Promise<ImplementationReview> {
+    if (this.reviewing.has(implementation.taskId)) throw new Error('正在审查同一实现任务，请稍后重试。')
+    this.reviewing.add(implementation.taskId)
+    try {
+      return await this.reviewTask(implementation, parentConversationId, runId, change)
+    } finally {
+      this.reviewing.delete(implementation.taskId)
+    }
+  }
+
+  private async reviewTask(implementation: RequirementImplementation, parentConversationId: string, runId: string, change?: AcceptanceChange): Promise<ImplementationReview> {
     const record = await this.record(implementation.taskId)
     if (!parentConversationId || record.runId !== runId || record.inputHash !== implementation.inputHash) throw new Error('Implementation does not belong to this requirement run.')
     const state = await this.storage.conversations.getConversation(record.conversationId)
@@ -109,13 +124,65 @@ export class RequirementImplementationService {
     const patchPath = await rmsdPath(this.root, path.join(this.root, record.taskId, `review-${patchSha256}.patch`))
     await writeFileAtomicAsync(patchPath, patch)
     const conversation = await this.storage.conversations.getConversation(record.conversationId)
+    if (conversation?.executionStatus === 'running') throw new Error('实现已重新开始，请等待结束后再审查。')
+    const evidence = implementationEvidence(await this.storage.conversations.getMessages(record.conversationId))
+    const reviewFile = await rmsdPath(this.root, path.join(this.root, record.taskId, 'acceptance.json'))
+    type SavedReview = { revision: number; manual: AcceptanceItem[]; confirmations: Record<string, { patch: string; value: NonNullable<AcceptanceItem['confirmation']> }> }
+    const saved: SavedReview = await fs.readFile(reviewFile, 'utf8').then(data => JSON.parse(data), (err: NodeJS.ErrnoException) => {
+      if (err.code !== 'ENOENT') throw err
+      return { revision: 0, manual: [], confirmations: {} }
+    })
+    const criteria = record.criteria ?? await this.legacyCriteria(record)
+    if (change) {
+      if (change.taskId !== record.taskId || change.patchSha256 !== patchSha256 || change.revision !== saved.revision) throw new Error('代码或验收记录已更新，请刷新差异后重试。')
+      if (typeof change.confirm !== 'boolean') throw new Error('请选择验收操作。')
+      if (change.newCriterion !== undefined) {
+        const text = change.newCriterion.trim()
+        if (!text || text.length > 2000 || change.itemId || change.confirm) throw new Error('请填写有效的人工验收条件。')
+        if (!saved.manual.some(item => item.text === text)) saved.manual.push({ id: randomUUID(), text, source: '人工补充' })
+      } else {
+        const item = [...criteria, ...saved.manual].find(item => item.id === change.itemId)
+        if (!item) throw new Error('找不到当前验收条件。')
+        if (change.confirm) {
+          const note = change.note?.trim() ?? ''
+          if ((!note && !change.evidenceId) || note.length > 2000) throw new Error('请关联执行记录或填写人工验证依据（最多 2000 字）。')
+          if (change.evidenceId && !evidence.some(e => e.id === change.evidenceId)) throw new Error('所选执行记录已失效。')
+          saved.confirmations[item.id] = { patch: patchSha256, value: { note, evidenceId: change.evidenceId, at: new Date().toISOString() } }
+        } else delete saved.confirmations[item.id]
+      }
+      saved.revision += 1
+      await writeTextAtomicAsync(reviewFile, JSON.stringify(saved))
+    }
+    const items = [...criteria, ...saved.manual].map(item => {
+      const confirmation = saved.confirmations[item.id]
+      return confirmation?.patch === patchSha256 && (!confirmation.value.evidenceId || evidence.some(e => e.id === confirmation.value.evidenceId))
+        ? { ...item, confirmation: confirmation.value } : item
+    })
     return { conversationId: record.conversationId, executionStatus: conversation?.executionStatus, files,
-      patch: patch.toString('utf8').slice(0, 200_000), patchPath, patchSha256, truncated: patch.toString('utf8').length > 200_000, acceptance: 'pending' }
+      patch: patch.toString('utf8').slice(0, 200_000), patchPath, patchSha256, truncated: patch.toString('utf8').length > 200_000, taskId: record.taskId, revision: saved.revision, items, evidence,
+      acceptance: items.length && items.every(item => item.confirmation) ? 'reviewed' : 'pending' }
   }
 
-  async reviewFromImplementation(taskId: string, conversationId: string, runId: string): Promise<ImplementationReview> {
+  private async legacyCriteria(record: ImplementationRecord): Promise<AcceptanceItem[]> {
+    const directory = await rmsdPath(record.directory, path.join(record.directory, record.metadataRelative))
+    const entries = await fs.readdir(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return [] as string[]
+    })
+    const files = entries.filter(file => /^input-\d+\.md$/.test(file))
+      .sort((a, b) => Number(a.slice(6, -3)) - Number(b.slice(6, -3)))
+    const docs = await Promise.all(files.map(async file => {
+      const raw = await fs.readFile(await rmsdPath(directory, path.join(directory, file)), 'utf8')
+      const split = raw.indexOf('\n\n')
+      return { title: raw.slice(2, split), content: raw.slice(split + 2) }
+    }))
+    // Legacy snapshots live inside the editable worktree. Trust only the original input bytes.
+    return hash(JSON.stringify(docs)) === record.businessHash ? acceptanceItems(docs.slice(0, -1)) : []
+  }
+
+  async reviewFromImplementation(taskId: string, conversationId: string, runId: string, change?: AcceptanceChange): Promise<ImplementationReview> {
     const record = await this.record(taskId)
     if (record.conversationId !== conversationId || record.runId !== runId) throw new Error('实现任务不属于当前会话。')
-    return this.review(record, record.parentConversationId, runId)
+    return this.review(record, record.parentConversationId, runId, change)
   }
 }

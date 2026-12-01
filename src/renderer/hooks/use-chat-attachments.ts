@@ -1,5 +1,6 @@
 import { useCallback, useState, type ClipboardEvent, type DragEvent } from 'react'
 import type { ChatDocumentAttachment, ChatImageAttachment } from '../../shared/types/conversation'
+import { useChatStore } from '../stores/use-chat-store'
 import { addDocumentAttachmentPaths, addReferenceImagePaths, MAX_REFERENCE_IMAGES } from '@/lib/chat-attachments'
 
 interface ChatAttachmentState {
@@ -13,6 +14,8 @@ const MAX_REFERENCE_IMAGE_BYTES = 12 * 1024 * 1024
 const SUPPORTED_REFERENCE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const
 
 export function useChatAttachments({ referenceImages, documentAttachments, setReferenceImages, setDocumentAttachments }: ChatAttachmentState) {
+  const owner = useChatStore(s => s.currentConversationId)
+  const updateDraft = useChatStore(s => s.updateDraft)
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const isSupported = (file: File) => SUPPORTED_REFERENCE_IMAGE_TYPES.includes(file.type as typeof SUPPORTED_REFERENCE_IMAGE_TYPES[number])
 
@@ -45,18 +48,18 @@ export function useChatAttachments({ referenceImages, documentAttachments, setRe
         const stored = await window.eva.file.saveClipboardImage({ dataUrl, mediaType: file.type as ChatImageAttachment['mediaType'] })
         return { ...stored, mediaType: file.type as ChatImageAttachment['mediaType'] }
       }))
-      setReferenceImages(addReferenceImagePaths(referenceImages, saved).images)
+      updateDraft(owner, draft => ({ referenceImages: addReferenceImagePaths(draft.referenceImages, saved).images }))
       setAttachmentError(null)
     } catch (error) {
       setAttachmentError(error instanceof Error ? error.message : 'Could not attach clipboard image.')
     }
-  }, [referenceImages, setReferenceImages])
+  }, [owner, referenceImages, updateDraft])
 
   const addDocumentPaths = useCallback(async (paths: string[], kind: ChatDocumentAttachment['kind'] = 'file') => {
     const result = addDocumentAttachmentPaths(documentAttachments, paths, kind)
-    if (result.attachments.length > documentAttachments.length) setDocumentAttachments(result.attachments)
+    updateDraft(owner, draft => ({ documentAttachments: addDocumentAttachmentPaths(draft.documentAttachments, paths, kind).attachments }))
     if (result.truncated) setAttachmentError('You can attach up to 20 files or folders at once.')
-  }, [documentAttachments, setDocumentAttachments])
+  }, [documentAttachments, owner, updateDraft])
 
   const handleAttachmentDrop = useCallback((event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()

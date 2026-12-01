@@ -64,12 +64,12 @@ export class ConversationStore {
     return path.join(this.dataDir, 'index.json')
   }
 
-  private readJson<T>(filePath: string, fallback: T): T {
+  private readJson<T>(filePath: string, fallback: T, strict = false): T {
     try {
-      if (!fs.existsSync(filePath)) return fallback
       const raw = fs.readFileSync(filePath, 'utf-8')
       return JSON.parse(raw) as T
-    } catch {
+    } catch (error) {
+      if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       return fallback
     }
   }
@@ -136,7 +136,7 @@ export class ConversationStore {
   }
 
   private readIndex(): ConversationIndex {
-    return this.readJson<ConversationIndex>(this.indexPath(), { ids: [] })
+    return this.readJson<ConversationIndex>(this.indexPath(), { ids: [] }, true)
   }
 
   private writeIndex(index: ConversationIndex): void {
@@ -154,7 +154,13 @@ export class ConversationStore {
    * transcripts with old content.
    */
   private ensureMessagePages(conversationId: string): MessagePageIndex {
-    const existing = this.readJson<MessagePageIndex | null>(this.messagePageIndexPath(conversationId), null)
+    let existing: MessagePageIndex | null = null
+    try {
+      existing = this.readJson<MessagePageIndex | null>(this.messagePageIndexPath(conversationId), null, true)
+    } catch (error) {
+      // A malformed index can be rebuilt from intact pages. I/O failures must propagate.
+      if (!(error instanceof SyntaxError)) throw error
+    }
     if (existing?.version === 1 && Array.isArray(existing.pages)) {
       if (existing.pages.length > 0) return existing
       // An empty index can still coexist with page files: an earlier partial
@@ -174,7 +180,8 @@ export class ConversationStore {
       return recovered
     }
 
-    const legacyMessages = this.readJson<ChatMessage[]>(this.messagesPath(conversationId), [])
+    const legacyMessages = this.readJson<ChatMessage[]>(this.messagesPath(conversationId), [], true)
+    if (!Array.isArray(legacyMessages)) throw new Error('旧版消息记录格式异常，无法迁移。')
     this.ensureDir(this.messagePagesDir(conversationId))
     const pages: MessagePageDescriptor[] = []
     for (let offset = 0; offset < legacyMessages.length; offset += MESSAGE_PAGE_SIZE) {
@@ -193,7 +200,8 @@ export class ConversationStore {
     let entries: string[]
     try {
       entries = fs.readdirSync(this.messagePagesDir(conversationId))
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       return { version: 1, pages: [] }
     }
 
@@ -203,7 +211,7 @@ export class ConversationStore {
       .sort()
     const pages: MessagePageDescriptor[] = []
     for (const id of pageIds) {
-      const messages = this.readJson<ChatMessage[]>(this.messagePagePath(conversationId, id), [])
+      const messages = this.readMessagePage(conversationId, id)
       if (messages.length === 0) continue
       pages.push({ id, count: messages.length })
     }
@@ -229,7 +237,9 @@ export class ConversationStore {
   }
 
   private readMessagePage(conversationId: string, pageId: string): ChatMessage[] {
-    return this.readJson<ChatMessage[]>(this.messagePagePath(conversationId, pageId), [])
+    const records: unknown = JSON.parse(fs.readFileSync(this.messagePagePath(conversationId, pageId), 'utf8'))
+    if (!Array.isArray(records)) throw new Error('消息页格式异常，无法读取历史记录。')
+    return records
   }
 
   private writeMessagePage(conversationId: string, pageId: string, messages: ChatMessage[]): void {
@@ -405,23 +415,37 @@ export class ConversationStore {
       const end = Math.min(total, offset + limit)
       if (offset >= end) return []
 
-      const messages: ChatMessage[] = []
-      let pageStart = 0
-      for (const page of index.pages) {
-        const pageEnd = pageStart + page.count
-        if (pageEnd <= offset) {
-          pageStart = pageEnd
-          continue
-        }
-        if (pageStart >= end) break
-        const records = this.readMessagePage(conversationId, page.id)
-        const from = Math.max(0, offset - pageStart)
-        const to = Math.min(records.length, end - pageStart)
-        messages.push(...records.slice(from, to))
-        pageStart = pageEnd
-      }
-      return messages
+      return this.readRange(conversationId, index, offset, end)
     })
+  }
+
+  async getMessageWindow(conversationId: string, before?: number, from?: number) {
+    return this.enqueue(() => {
+      const index = this.ensureMessagePages(conversationId)
+      const total = this.totalPageMessages(index)
+      const end = Math.min(total, before ?? total)
+      const offset = Math.max(0, Math.min(from ?? end, end - MESSAGE_PAGE_SIZE))
+      return { offset, messages: this.readRange(conversationId, index, offset, end) }
+    })
+  }
+
+  private readRange(conversationId: string, index: MessagePageIndex, offset: number, end: number): ChatMessage[] {
+    const messages: ChatMessage[] = []
+    let pageStart = 0
+    for (const page of index.pages) {
+      const pageEnd = pageStart + page.count
+      if (pageEnd <= offset) {
+        pageStart = pageEnd
+        continue
+      }
+      if (pageStart >= end) break
+      const records = this.readMessagePage(conversationId, page.id)
+      const from = Math.max(0, offset - pageStart)
+      const to = Math.min(records.length, end - pageStart)
+      messages.push(...records.slice(from, to))
+      pageStart = pageEnd
+    }
+    return messages
   }
 
   /** Read the newest messages without scanning earlier pages. Used for model context. */
@@ -447,11 +471,13 @@ export class ConversationStore {
       const storedMessage: ChatMessage = { ...message, conversationId }
       const index = this.ensureMessagePages(conversationId)
       let page = index.pages.at(-1)
+      let messages: ChatMessage[] = []
       if (!page || page.count >= MESSAGE_PAGE_SIZE) {
         page = { id: this.nextMessagePageId(conversationId, index), count: 0 }
         index.pages.push(page)
+      } else {
+        messages = this.readMessagePage(conversationId, page.id)
       }
-      const messages = this.readMessagePage(conversationId, page.id)
       messages.push(storedMessage)
       page.count = messages.length
       this.writeMessagePage(conversationId, page.id, messages)

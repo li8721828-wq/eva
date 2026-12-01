@@ -1,13 +1,14 @@
+import type { HistoryWindow, ConversationHistory } from './types/conversation'
 import { IPC } from './ipc-channels'
 import type { GeneratePurposeDraftInput, GeneratePurposeHandoffDraftInput, PurposeDraftAnalysis, PurposeHandoffDraft } from './types/purpose'
 import type { ContinuePurposeInput, CreatePurposeInput, Purpose, PurposeHandoffInput, PurposePreflight, PurposeRef, UpdatePurposeInput } from './types/purpose'
-import type { ChatMessage, Conversation } from './types/conversation'
+import type { Conversation } from './types/conversation'
 import type { ProjectKnowledgeEntry, ProjectKnowledgeScope, ProjectKnowledgeStatus } from './types/project-knowledge'
 import type { LongTermMemory, LongTermMemoryScope, LongTermMemoryStatus, UpdateLongTermMemoryInput } from './types/long-term-memory'
 import type { TaskRunSnapshot } from './types/task'
 import type { AppServerStatus } from './types/automation'
 import type { RequirementRun, SubmitClarificationAnswersInput, SubmitCodingInput, SubmitDslInput, SubmitHostVerificationInput, SubmitRequirementInput, SubmitRequirementModelingInput, SubmitSpecificationInput, SubmitSpecificationResolutionInput } from './types/requirement-engineering'
-import type { ImplementRequirementInput, ImplementationHandoff, ImplementationReview } from './types/requirement-implementation'
+import type { AcceptanceChange, ImplementRequirementInput, ImplementationHandoff, ImplementationReview } from './types/requirement-implementation'
 
 /** Canonical argument/result contracts for high-risk renderer/main boundaries. */
 export interface IpcContract {
@@ -23,8 +24,8 @@ export interface IpcContract {
   [IPC.PURPOSE_CONTINUE]: { args: [input: ContinuePurposeInput]; result: Conversation }
   [IPC.PURPOSE_ATTACH]: { args: [ref: PurposeRef, conversationId: string]; result: void }
   [IPC.CONVERSATION_LOAD]: {
-    args: [id: string]
-    result: { conversation: Conversation; messages: ChatMessage[] }
+    args: [id: string, window?: HistoryWindow]
+    result: ConversationHistory
   }
   [IPC.FILE_READ]: { args: [path: string, workspacePath?: string]; result: string }
   [IPC.FILE_WRITE]: { args: [path: string, content: string, workspacePath?: string]; result: void }
@@ -50,6 +51,7 @@ export interface IpcContract {
   [IPC.REQUIREMENT_DSL_SUBMIT]: { args: [input: SubmitDslInput]; result: RequirementRun }
   [IPC.REQUIREMENT_CODING_SUBMIT]: { args: [input: SubmitCodingInput]; result: RequirementRun }
   [IPC.REQUIREMENT_IMPLEMENT]: { args: [input: ImplementRequirementInput]; result: ImplementationHandoff }
+  [IPC.REQUIREMENT_ACCEPTANCE_SAVE]: { args: [input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>, change: AcceptanceChange]; result: ImplementationReview }
   [IPC.REQUIREMENT_IMPLEMENT_REVIEW]: { args: [input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>]; result: ImplementationReview }
   [IPC.REQUIREMENT_HOST_VERIFY]: { args: [input: SubmitHostVerificationInput]; result: RequirementRun }
   [IPC.REQUIREMENT_SPECIFICATION_RESOLUTION]: { args: [input: SubmitSpecificationResolutionInput]; result: RequirementRun }

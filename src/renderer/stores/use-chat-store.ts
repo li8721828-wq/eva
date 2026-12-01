@@ -51,7 +51,16 @@ export function isStreamedTextRendered(
   return !(latest?.role === 'assistant' && latest.content === stream.content)
 }
 
-interface ChatState {
+interface ChatDraft {
+  inputText: string
+  quotedMessage: ChatMessageReference | null
+  referenceImages: ChatImageAttachment[]
+  documentAttachments: ChatDocumentAttachment[]
+  /** The skill picked from the `/` menu for the next message only. Renderer-local draft state. */
+  attachedSkill: { name: string; description: string } | null
+}
+
+interface ChatState extends ChatDraft {
   conversations: Conversation[]
   currentConversationId: string | null
   messages: ChatMessage[]
@@ -60,12 +69,10 @@ interface ChatState {
   pendingMessageIds: Record<string, string[]>
   streamingByConversation: Record<string, ConversationStreamState>
   requirementProgressByConversation: Record<string, RequirementProgressState>
-  inputText: string
-  quotedMessage: ChatMessageReference | null
-  referenceImages: ChatImageAttachment[]
-  documentAttachments: ChatDocumentAttachment[]
-  /** The skill picked from the `/` menu for the next message only. Renderer-local draft state. */
-  attachedSkill: { name: string; description: string } | null
+  drafts: Record<string, ChatDraft>
+  historyOffset: number | null
+  loadingEarlier: boolean
+  loadEarlier: () => Promise<void>
   error: string | null
 
   // Data setters
@@ -73,6 +80,7 @@ interface ChatState {
   setCurrentConversationId: (id: string | null) => void
   setMessages: (messages: ChatMessage[]) => void
   addMessage: (message: ChatMessage) => void
+  updateDraft: (id: string | null, change: (draft: ChatDraft) => Partial<ChatDraft>) => void
   setInputText: (text: string) => void
   setQuotedMessage: (message: ChatMessageReference | null) => void
   setReferenceImages: (images: ChatImageAttachment[]) => void
@@ -98,13 +106,34 @@ interface ChatState {
   setConversationPermissions: (id: string, permissionLevel: ConversationPermissionLevel, fileAccessGrants?: FileAccessGrant[]) => Promise<void>
   setConversationSymposium: (id: string, symposium: AgentSymposium) => Promise<void>
   setConversationGitBranch: (id: string, branch: string) => Promise<void>
-  sendMessage: (agentId?: string) => Promise<void>
+  sendMessage: (agentId?: string, replay?: ChatMessage) => Promise<void>
   abortStream: () => void
   decideGoalConfirmation: (conversationId: string, confirmationId: string, approved: boolean) => Promise<void>
   decideToolApproval: (conversationId: string, approvalId: string, approved: boolean, rememberScope?: 'once' | 'session') => Promise<void>
   decideAskUser: (conversationId: string, askId: string, optionId: string) => Promise<void>
   appendStreamEvent: (event: ChatStreamEvent) => void
   clearCurrentChat: () => void
+}
+
+const emptyDraft = (): ChatDraft => ({
+  inputText: '', quotedMessage: null, referenceImages: [], documentAttachments: [], attachedSkill: null,
+})
+
+function chatDraft({ inputText, quotedMessage, referenceImages, documentAttachments, attachedSkill }: ChatDraft): ChatDraft {
+  return { inputText, quotedMessage, referenceImages, documentAttachments, attachedSkill }
+}
+
+function sameDraft(a: ChatDraft, b: ChatDraft): boolean {
+  return a.inputText === b.inputText && a.quotedMessage === b.quotedMessage && a.referenceImages === b.referenceImages
+    && a.documentAttachments === b.documentAttachments && a.attachedSkill === b.attachedSkill
+}
+
+function switchChat(state: ChatState, id: string | null): Partial<ChatState> {
+  if (state.currentConversationId === id) return {}
+  const drafts = { ...state.drafts, [state.currentConversationId ?? '']: chatDraft(state) }
+  const restored = drafts[id ?? ''] ?? emptyDraft()
+  delete drafts[id ?? '']
+  return { currentConversationId: id, drafts, ...restored, historyOffset: null, loadingEarlier: false }
 }
 
 function generateId(): string {
@@ -126,6 +155,16 @@ let conversationLoadSequence = 0
 // second submit in that window would slip past the stream guard and send the
 // same prompt twice. Held until the round is live (or the send failed).
 let sendStartInFlight = false
+const dispatchedDrafts = new Map<string, { messageId: string; draft: ChatDraft }>()
+
+function restoreFailedDraft(state: ChatState, id: string, messageId?: string): Partial<ChatState> {
+  const entry = dispatchedDrafts.get(id)
+  if (!entry || entry.messageId !== messageId) return {}
+  const foreground = state.currentConversationId === id
+  const current = foreground ? state : state.drafts[id]
+  if (current && (current.inputText || current.quotedMessage || current.attachedSkill || current.referenceImages.length || current.documentAttachments.length)) return {}
+  return foreground ? entry.draft : { drafts: { ...state.drafts, [id]: entry.draft } }
+}
 
 function mergePendingMessages(serverMessages: ChatMessage[], localMessages: ChatMessage[], pendingIds: string[]): ChatMessage[] {
   if (pendingIds.length === 0) return serverMessages
@@ -138,6 +177,9 @@ function mergePendingMessages(serverMessages: ChatMessage[], localMessages: Chat
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
+  drafts: {},
+  historyOffset: null,
+  loadingEarlier: false,
   conversations: [],
   currentConversationId: null,
   messages: [],
@@ -153,11 +195,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   error: null,
 
   setConversations: (conversations) => set({ conversations }),
-  // A picked skill belongs to the conversation whose workspace listed it, so switching
-  // conversations must drop it rather than carry a name the new workspace may not have.
-  setCurrentConversationId: (id) => set({ currentConversationId: id, attachedSkill: null }),
+  setCurrentConversationId: (id) => set(state => switchChat(state, id)),
   setMessages: (messages) => set({ messages }),
-  addMessage: (message) => set((s) => ({ messages: [...s.messages, message] })),
+  addMessage: (message) => set((s) => ({ messages: s.currentConversationId === message.conversationId ? [...s.messages, message] : s.messages })),
+  updateDraft: (id, change) => set(state => {
+    if (id === state.currentConversationId) return change(state)
+    const key = id ?? ''
+    const draft = state.drafts[key]
+    return draft ? { drafts: { ...state.drafts, [key]: { ...draft, ...change(draft) } } } : {}
+  }),
   setInputText: (text) => set({ inputText: text }),
   setQuotedMessage: (message) => set({ quotedMessage: message }),
   setReferenceImages: (images) => set({ referenceImages: images }),
@@ -221,17 +267,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!conversationId || state.streamingByConversation[conversationId]?.isStreaming) return
     const index = state.messages.findIndex((message) => message.id === messageId)
     if (index < 0 || state.messages[index].role !== 'assistant') return
-    const previousUser = [...state.messages.slice(0, index)].reverse().find((message) => message.role === 'user')
-    if (!previousUser) return
-    // Remove the original prompt and response branch so sendMessage can add
-    // one clean prompt for the regenerated answer.
-    await state.deleteMessagesFrom(previousUser.id)
-    set({
-      inputText: previousUser.content,
-      referenceImages: previousUser.images || [],
-      documentAttachments: previousUser.attachments || [],
-    })
-    await get().sendMessage()
+    let previousUser = state.messages.slice(0, index).reverse().find(message => message.role === 'user')
+    let before = state.historyOffset
+    try {
+      while (!previousUser && before && get().currentConversationId === conversationId) {
+        const page = await window.eva.conversation.load(conversationId, { before })
+        previousUser = [...page.messages].reverse().find(message => message.role === 'user')
+        before = page.offset ?? 0
+      }
+      if (previousUser && get().currentConversationId === conversationId) await get().sendMessage(undefined, previousUser)
+    } catch (error) {
+      if (get().currentConversationId === conversationId) set({ error: String(error) })
+    }
   },
 
   loadConversations: async () => {
@@ -245,6 +292,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   createConversation: async (agentId, mode, workspaceId) => {
     try {
+      const selectedAtStart = get().currentConversationId
       const resolvedAgentId = agentId || ''
       const workspaceState = useWorkspaceStore.getState()
       const resolvedWorkspaceId = workspaceId === undefined ? workspaceState.activeWorkspaceId : workspaceId
@@ -261,10 +309,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       })
       set((s) => ({
         conversations: [conv, ...s.conversations],
-        currentConversationId: conv.id,
-        messages: [],
-        isConversationLoading: false,
-        error: null,
+        ...(s.currentConversationId === selectedAtStart ? { ...switchChat(s, conv.id), messages: [], isConversationLoading: false, error: null } : {}),
       }))
       return conv
     } catch (err) {
@@ -276,8 +321,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   selectConversation: async (id) => {
     const requestSequence = ++conversationLoadSequence
     try {
-      set({ currentConversationId: id, messages: [], isConversationLoading: true, error: null })
-      const result = await window.eva.conversation.load(id)
+      set(state => ({ ...switchChat(state, id), messages: [], historyOffset: null, loadingEarlier: false, isConversationLoading: true, error: null }))
+      const result = await window.eva.conversation.load(id, {})
       if (get().currentConversationId === id && requestSequence === conversationLoadSequence) {
         const state = get()
         const pendingIds = state.pendingMessageIds[id] || []
@@ -286,6 +331,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const remainingPendingIds = pendingIds.filter((messageId) => !persistedIds.has(messageId))
         set((current) => ({
           messages,
+          historyOffset: result.offset ?? 0,
           isConversationLoading: false,
           pendingMessageIds: remainingPendingIds.length > 0
             ? { ...current.pendingMessageIds, [id]: remainingPendingIds }
@@ -306,14 +352,35 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     } catch (err) {
       console.error('Failed to load conversation:', err)
-      if (get().currentConversationId === id && requestSequence === conversationLoadSequence) set({ isConversationLoading: false })
+      if (get().currentConversationId === id && requestSequence === conversationLoadSequence) set({ isConversationLoading: false, error: String(err) })
+    }
+  },
+
+  loadEarlier: async () => {
+    const { currentConversationId: id, historyOffset: before, loadingEarlier } = get()
+    if (!id || !before || loadingEarlier) return
+    const sequence = conversationLoadSequence
+    set({ loadingEarlier: true })
+    try {
+      const result = await window.eva.conversation.load(id, { before })
+      if (get().currentConversationId !== id || get().historyOffset !== before || sequence !== conversationLoadSequence) return
+      set(state => {
+        const existing = new Set(state.messages.map(message => message.id))
+        return { messages: [...result.messages.filter(message => !existing.has(message.id)), ...state.messages], historyOffset: result.offset ?? 0 }
+      })
+    } catch (error) {
+      if (get().currentConversationId === id) set({ error: String(error) })
+    } finally {
+      if (get().currentConversationId === id && sequence === conversationLoadSequence) set({ loadingEarlier: false })
     }
   },
 
   refreshConversation: async (id) => {
+    if (get().currentConversationId !== id) return
     const requestSequence = ++conversationLoadSequence
     try {
-      const result = await window.eva.conversation.load(id)
+      set({ loadingEarlier: false })
+      const result = await window.eva.conversation.load(id, { from: get().historyOffset ?? undefined })
       if (get().currentConversationId !== id || requestSequence !== conversationLoadSequence) return
       set((state) => {
         const stream = state.streamingByConversation[id]
@@ -342,6 +409,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         )
         return {
           messages,
+          historyOffset: result.offset ?? 0,
           isConversationLoading: false,
           pendingMessageIds: remainingPendingIds.length > 0
             ? { ...state.pendingMessageIds, [id]: remainingPendingIds }
@@ -355,33 +423,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (get().currentConversationId === id) useTaskStore.getState().hydrateSnapshot(snapshot)
     } catch (err) {
       console.error('Failed to refresh conversation:', err)
+      if (get().currentConversationId === id && conversationLoadSequence === requestSequence) set({ error: String(err), isConversationLoading: false })
     }
   },
 
   deleteConversation: async (id) => {
     try {
       await window.eva.conversation.delete(id)
-      set((s) => {
-        const conversations = s.conversations.filter((c) => c.id !== id)
-        const { [id]: _removed, ...streamingByConversation } = s.streamingByConversation
-        const { [id]: _pendingRemoved, ...pendingMessageIds } = s.pendingMessageIds
-        const updates: Partial<ChatState> = { conversations, streamingByConversation, pendingMessageIds }
-        if (s.currentConversationId === id) {
-          updates.currentConversationId = conversations.find((conversation) => !conversation.archived)?.id || null
-          updates.messages = []
-        }
-        return updates
+      dispatchedDrafts.delete(id)
+      const wasSelected = get().currentConversationId === id
+      set(s => {
+        const conversations = s.conversations.filter(c => c.id !== id)
+        const next = conversations.find(c => !c.archived)?.id ?? null
+        const change: Partial<ChatState> = wasSelected ? { ...switchChat(s, next), messages: [] } : {}
+        const drafts = { ...(change.drafts ?? s.drafts) }
+        delete drafts[id]
+        const { [id]: _stream, ...streamingByConversation } = s.streamingByConversation
+        const { [id]: _pending, ...pendingMessageIds } = s.pendingMessageIds
+        return { ...change, drafts, conversations, streamingByConversation, pendingMessageIds }
       })
-      // If we switched to another conversation, load its messages
-      const state = get()
-      if (state.currentConversationId && state.currentConversationId !== id) {
-        try {
-          const result = await window.eva.conversation.load(state.currentConversationId)
-          set({ messages: result.messages })
-        } catch {
-          // ignore
-        }
-      }
+      const next = get().currentConversationId
+      if (wasSelected && next) await get().selectConversation(next)
     } catch (err) {
       console.error('Failed to delete conversation:', err)
     }
@@ -390,25 +452,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   archiveConversation: async (id) => {
     try {
       await window.eva.conversation.update(id, { archived: true })
-      set((state) => {
-        const conversations = state.conversations.map((conversation) =>
-          conversation.id === id ? { ...conversation, archived: true } : conversation
-        )
-        const updates: Partial<ChatState> = { conversations }
-        if (state.currentConversationId === id) {
-          updates.currentConversationId = conversations.find((conversation) => !conversation.archived)?.id || null
-          updates.messages = []
-        }
+      const wasSelected = get().currentConversationId === id
+      set(state => {
+        const conversations = state.conversations.map(item => item.id === id ? { ...item, archived: true } : item)
+        const next = conversations.find(c => !c.archived)?.id ?? null
         const { [id]: _removed, ...streamingByConversation } = state.streamingByConversation
-        updates.streamingByConversation = streamingByConversation
-        return updates
+        return { ...(wasSelected ? { ...switchChat(state, next), messages: [] } : {}), conversations, streamingByConversation }
       })
-
-      const nextConversationId = get().currentConversationId
-      if (nextConversationId) {
-        const result = await window.eva.conversation.load(nextConversationId)
-        set({ messages: result.messages })
-      }
+      const next = get().currentConversationId
+      if (wasSelected && next) await get().selectConversation(next)
     } catch (err) {
       console.error('Failed to archive conversation:', err)
     }
@@ -489,8 +541,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  sendMessage: async (agentId) => {
-    const { inputText, quotedMessage, referenceImages, documentAttachments, attachedSkill, currentConversationId } = get()
+  sendMessage: async (agentId, replay) => {
+    const currentConversationId = get().currentConversationId
+    if (replay && replay.conversationId !== currentConversationId) return
+    const draft = replay ? {
+      inputText: replay.content, quotedMessage: replay.quotedMessage ?? null, referenceImages: replay.images ?? [],
+      documentAttachments: replay.attachments ?? [], attachedSkill: replay.attachedSkillName ? { name: replay.attachedSkillName, description: '' } : null,
+    } : chatDraft(get())
+    const { inputText, quotedMessage, referenceImages, documentAttachments, attachedSkill } = draft
     if ((!inputText.trim() && referenceImages.length === 0 && documentAttachments.length === 0) || (currentConversationId && get().streamingByConversation[currentConversationId]?.isStreaming)) return
     if (sendStartInFlight) return
     sendStartInFlight = true
@@ -561,35 +619,44 @@ export const useChatStore = create<ChatState>((set, get) => ({
         timestamp: Date.now(),
       }
 
-      set((s) => ({
-        messages: [...s.messages, userMessage],
-        pendingMessageIds: {
-          ...s.pendingMessageIds,
-          [convId!]: [...new Set([...(s.pendingMessageIds[convId!] || []), userMessage.id])],
-        },
-        inputText: '',
-        quotedMessage: null,
-        referenceImages: [],
-        documentAttachments: [],
-        attachedSkill: null,
-        streamingByConversation: {
-          ...s.streamingByConversation,
-          [convId!]: { isStreaming: true, content: '', reasoningContent: '', toolCalls: [], executionTimeline: [], progressUpdates: [], startedAt: Date.now() },
-        },
-        error: null,
-      }))
+      if (!replay) dispatchedDrafts.set(convId, { messageId: userMessage.id, draft })
+      set((s) => {
+        const foreground = s.currentConversationId === convId
+        const draftKey = currentConversationId ?? ''
+        const drafts = { ...s.drafts }
+        const original = s.currentConversationId === currentConversationId ? s : drafts[draftKey]
+        const consume = !replay && original && sameDraft(original, draft)
+        if (consume && s.currentConversationId !== currentConversationId) delete drafts[draftKey]
+        return {
+          drafts,
+          ...(consume && s.currentConversationId === currentConversationId ? emptyDraft() : {}),
+          messages: foreground ? [...s.messages, userMessage] : s.messages,
+          pendingMessageIds: {
+            ...s.pendingMessageIds,
+            [convId!]: [...new Set([...(s.pendingMessageIds[convId!] || []), userMessage.id])],
+          },
+          streamingByConversation: {
+            ...s.streamingByConversation,
+            [convId!]: { isStreaming: true, content: '', reasoningContent: '', toolCalls: [], executionTimeline: [], progressUpdates: [], startedAt: Date.now() },
+          },
+          error: foreground ? null : s.error,
+        }
+      })
 
       try {
         await window.eva.chat.send(convId, messageContent, requestedAgentId, referenceImages, documentAttachments, quotedMessage || undefined, userMessage.id, attachedSkill?.name)
       } catch (err) {
         console.error('Failed to send message:', err)
         set((s) => ({
+          ...restoreFailedDraft(s, convId!, userMessage.id),
           streamingByConversation: { ...s.streamingByConversation, [convId!]: createIdleStream() },
           // The send never reached the persistence layer, so the optimistic row
           // has nothing to reconcile against and would stay on screen forever.
           pendingMessageIds: Object.fromEntries(Object.entries(s.pendingMessageIds).filter(([id]) => id !== convId)),
-          error: 'Failed to send message. Please check your configuration.',
+          messages: s.messages.filter(message => message.id !== userMessage.id),
+          error: s.currentConversationId === convId ? String(err) : s.error,
         }))
+        dispatchedDrafts.delete(convId)
       }
     } finally {
       sendStartInFlight = false
@@ -620,6 +687,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         },
       },
     }))
+    dispatchedDrafts.delete(currentConversationId)
     void window.eva.chat.abort(currentConversationId)
   },
 
@@ -962,6 +1030,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       case 'done': {
+        dispatchedDrafts.delete(conversationId)
         const { streamingByConversation } = get()
         const existingStream = streamingByConversation[conversationId]
         // Ignore duplicate terminal events after this response has already
@@ -1050,6 +1119,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       case 'error': {
         const errorMsg = event.error || 'An error occurred'
         set((s) => ({
+          ...restoreFailedDraft(s, conversationId, event.unsavedMessageId),
           streamingByConversation: { ...s.streamingByConversation, [conversationId]: createIdleStream() },
           // The optimistic user row only bridged the gap until the persistence
           // snapshot. A failed round never produced one, so keeping the id would
@@ -1060,6 +1130,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // The main process persists the canonical failure message and then
         // emits a conversation refresh. Avoid showing a second, transient
         // assistant bubble with raw gateway text before that record arrives.
+        dispatchedDrafts.delete(conversationId)
         void get().refreshConversation(conversationId)
         break
       }

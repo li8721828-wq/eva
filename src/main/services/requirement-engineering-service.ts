@@ -13,7 +13,7 @@ import { getStorage } from '../storage'
 import { buildDocumentAttachmentContext } from './document-attachment-service'
 import { assertRequirementSourceSize, readRequirementSource } from './requirement-source-reader'
 import { RequirementImplementationService } from './requirement-implementation-service'
-import type { ImplementRequirementInput, ImplementationHandoff, ImplementationReview } from '../../shared/types/requirement-implementation'
+import type { AcceptanceChange, ImplementRequirementInput, ImplementationHandoff, ImplementationReview } from '../../shared/types/requirement-implementation'
 import { requirementImplementationMode } from '../../shared/requirement-implementation'
 import { recordActivity } from './activity-log'
 import { RequirementRunRepository } from './requirement-run-repository'
@@ -129,10 +129,23 @@ export class RequirementEngineeringService {
       return this.withRun(run, async () => {
         await this.ensureWorkspacePackage(run, conversation)
         const documents = run.documents.filter(document => document.stage === 'source')
+        let contractCriteria: string[] | undefined
         if (input.mode === 'confirmed') {
           if (!['ready-for-specification', 'ready-for-implementation', 'awaiting-spec-resolution'].includes(run.status)) throw new Error('请先确认会影响业务结果的需求决定，或明确采用已有模拟规格试验。')
           documents.push(await this.requireRelease(run, 'requirement'))
-          if (run.releases?.specification) documents.push(await this.requireRelease(run, 'specification'))
+          if (run.releases?.specification) {
+            const spec = await this.requireRelease(run, 'specification')
+            documents.push(spec)
+            const released = await this.readReleasedSpecContract(run, spec)
+            if (released) {
+              documents.push(released.document)
+              contractCriteria = released.contract.rules.flatMap(rule => [
+                [rule.id, rule.condition, rule.outcome, rule.manual].filter(Boolean).join(' · '),
+                ...(rule.checks ?? []).map(check => [rule.id, check.id, JSON.stringify(check)].join(' · ')),
+                ...rule.cases.map(test => [rule.id, test.id, test.entity, test.command, test.actor, test.state, JSON.stringify(test.input), JSON.stringify(test.expect)].join(' · ')),
+              ])
+            }
+          }
         } else {
           if (run.status !== 'awaiting-materials' || !run.materialPreviewDocumentId) throw new Error('当前没有可采用的模拟材料与规格。')
           const draft = (run.materialDraftDocumentIds || []).map(id => run.documents.find(document => document.id === id)).filter((document): document is RequirementDocument => Boolean(document))
@@ -151,7 +164,9 @@ export class RequirementEngineeringService {
         const businessHash = contentHash(JSON.stringify(inputs))
         this.implementationService ??= new RequirementImplementationService(this.storage)
         const task = await this.implementationService.prepare({ parent: conversation, runId: run.id, title: run.requirementTitle || conversation.title,
-          mode: input.mode, businessHash, documents: inputs, existing: run.implementation })
+          mode: input.mode, businessHash, documents: inputs, existing: run.implementation,
+          criteriaDocuments: contractCriteria ? [{ title: '已发布的规格验收契约', content: '## 验收条件\n' + contractCriteria.map(text => '- ' + text).join('\n') }]
+            : documents.filter(doc => doc.stage !== 'source' && (input.mode === 'confirmed' || doc.dimension === 'material-draft-specification')) })
         run.implementation = { taskId: task.taskId, inputHash: task.inputHash, conversationId: task.conversationId, mode: task.mode,
           worktreePath: task.worktreePath, branch: task.branch, baselineCommit: task.baselineCommit, createdAt: task.createdAt }
         await this.persist(run)
@@ -160,19 +175,19 @@ export class RequirementEngineeringService {
     }, input.runId)
   }
 
-  async reviewImplementation(input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>): Promise<ImplementationReview> {
+  async reviewImplementation(input: Pick<ImplementRequirementInput, 'conversationId' | 'runId'>, change?: AcceptanceChange): Promise<ImplementationReview> {
     return this.runSubmission(input.conversationId, undefined, async () => {
       const conversation = await this.getConversation(input.conversationId)
       if (conversation.requirementImplementation) {
         if (conversation.requirementImplementation.runId !== input.runId) throw new Error('实现任务不属于指定需求。')
         this.implementationService ??= new RequirementImplementationService(this.storage)
-        return this.implementationService.reviewFromImplementation(conversation.requirementImplementation.taskId, conversation.id, input.runId)
+        return this.implementationService.reviewFromImplementation(conversation.requirementImplementation.taskId, conversation.id, input.runId, change)
       }
       const run = (await this.list(input.conversationId)).find(run => run.id === input.runId && (run.interactionConversationId ?? run.conversationId) === input.conversationId)
       if (!run?.implementation) throw new Error('当前需求还没有实现任务。')
       await this.ensureWorkspacePackage(run, conversation)
       this.implementationService ??= new RequirementImplementationService(this.storage)
-      return this.implementationService.review(run.implementation, conversation.id, run.id)
+      return this.implementationService.review(run.implementation, conversation.id, run.id, change)
     }, input.runId)
   }
 
