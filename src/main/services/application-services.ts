@@ -7,6 +7,9 @@ import type { StorageManager } from '../storage'
 import { McpClientManager } from './mcp-client-manager'
 import { getModelContextWindowTokens } from '../../shared/constants'
 import { MemoryAgentService } from './memory-agent-service'
+import { ComplexDeliveryWorkflowService } from './complex-delivery-workflow'
+import { createComplexDeliveryTool } from '../tools/complex-delivery-tools'
+import { getAgentOsScheduler } from './agent-os-scheduler'
 
 /**
  * The composition-root dependency set shared by renderer-facing handlers.
@@ -21,6 +24,7 @@ export interface ApplicationServices {
   projectIndexService?: ProjectIndexService
   mcpClientManager: McpClientManager
   memoryAgent: MemoryAgentService
+  complexDelivery?: ComplexDeliveryWorkflowService
 }
 
 /** Build long-lived application dependencies once, before IPC handlers are registered. */
@@ -29,6 +33,8 @@ export function createApplicationServices(storage: StorageManager, providerRegis
   const terminalService = new TerminalServiceImpl()
   const projectIndexService = new ProjectIndexService(storage.projectIndexes, storage.workspaces)
   const toolRegistry = createToolRegistry(projectIndexService, providerRegistry, storage.personalPreferences, storage.longTermMemory)
+  const complexDelivery = new ComplexDeliveryWorkflowService({ storage, providerRegistry, scheduler: getAgentOsScheduler() })
+  toolRegistry.register(createComplexDeliveryTool(storage, complexDelivery))
   const mcpClientManager = new McpClientManager(storage.mcpServers)
   for (const config of storage.config.getProviders()) {
     if (!config.apiKey) continue
@@ -59,5 +65,5 @@ export function createApplicationServices(storage: StorageManager, providerRegis
   const memoryAgent = new MemoryAgentService(storage.longTermMemory, providerRegistry, storage.personalPreferences, storage.memoryAgentQueue)
   void memoryAgent.restorePending()
 
-  return { storage, fileService, terminalService, toolRegistry, providerRegistry, projectIndexService, mcpClientManager, memoryAgent }
+  return { storage, fileService, terminalService, toolRegistry, providerRegistry, projectIndexService, mcpClientManager, memoryAgent, complexDelivery }
 }

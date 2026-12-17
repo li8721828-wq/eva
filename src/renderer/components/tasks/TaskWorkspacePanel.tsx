@@ -13,6 +13,7 @@ import {
   FileText,
   FolderOpen,
   ListTodo,
+  ListChecks,
   Loader2,
   PanelTopOpen,
   Play,
@@ -38,6 +39,7 @@ import { useWorkspaceStore } from '@/stores/use-workspace-store'
 import type { RequirementDocument, RequirementRun } from '../../../shared/types/requirement-engineering'
 import { ProjectKnowledgePanel } from '@/components/settings/ProjectKnowledgePanel'
 import { PurposePanel } from './PurposePanel'
+import { DeliveryWorkflowPanel } from './DeliveryWorkflowPanel'
 import { NativeAgentView } from '@/components/chat/NativeAgentView'
 
 type StepItem = {
@@ -193,7 +195,7 @@ export function TaskWorkspacePanel({ onCompactChange }: { onCompactChange?: (com
   const liveStream = currentConversationId ? streamingByConversation[currentConversationId] : undefined
   const latestResponse = [...messages].reverse().find(message => message.role === 'assistant' && !message.progressKind)
   const nativeTranscript = liveStream?.isStreaming ? liveStream.nativeAgent : latestResponse?.nativeAgent
-  const nativeSummary = nativeTranscript ? { ...nativeTranscript, events: nativeTranscript.events.filter(event => ['session', 'goal', 'todo', 'retry', 'compaction_start', 'compaction_end'].includes(event.type)) } : undefined
+  const nativeSummary = nativeTranscript ? { ...nativeTranscript, events: nativeTranscript.events.filter(event => ['session', 'goal', 'todo', 'step_end', 'turn_start', 'retry', 'compaction_start', 'compaction_end'].includes(event.type)) } : undefined
   const roundChecklist = useMemo(() => nativeTranscript ? null : buildPlanChecklist(liveStream?.isStreaming
     ? liveStream.progressUpdates
     : latestResponse?.progressUpdates || []), [liveStream, latestResponse, nativeTranscript])
@@ -434,6 +436,10 @@ export function TaskWorkspacePanel({ onCompactChange }: { onCompactChange?: (com
           className={cn('flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors', rightPanelTab === 'purposes' ? 'bg-violet-100/80 text-violet-800' : 'text-zinc-500 hover:bg-white/75 hover:text-zinc-800')}>
           <Target className="h-3.5 w-3.5" /> {language === 'zh' ? '主线' : language === 'ja' ? '主線' : 'Purposes'}
         </button>
+        <button type="button" role="tab" tabIndex={rightPanelTab === 'workflow' ? 0 : -1} aria-selected={rightPanelTab === 'workflow'} onClick={() => setRightPanelTab('workflow')}
+          className={cn('flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors', rightPanelTab === 'workflow' ? 'bg-violet-100/80 text-violet-800' : 'text-zinc-500 hover:bg-white/75 hover:text-zinc-800')}>
+          <ListChecks className="h-3.5 w-3.5" /> {language === 'zh' ? '流程' : language === 'ja' ? 'フロー' : 'Workflow'}
+        </button>
         <button
           type="button"
           role="tab"
@@ -498,6 +504,11 @@ export function TaskWorkspacePanel({ onCompactChange }: { onCompactChange?: (com
 
       {rightPanelTab === 'files' && <FileExplorer className="min-h-0 flex-1" onFileSelect={() => setRightPanelTab('editor')} />}
       {rightPanelTab === 'purposes' && <PurposePanel key={activeWorkspaceId} workspaceId={activeWorkspaceId} />}
+      {rightPanelTab === 'workflow' && (conversationInWorkspace && currentConversation && !currentConversation.channel
+        && workspaces.some(workspace => workspace.id === currentConversation.workspaceId || (!currentConversation.workspaceId && workspace.path === currentConversation.workspacePath))
+        && !currentConversation.parentConversationId && !currentConversation.requirementImplementation && !currentConversation.symposium
+        ? <DeliveryWorkflowPanel key={currentConversation.id} conversationId={currentConversation.id} />
+        : <p className="px-4 py-4 text-sm text-[var(--text-secondary)]">{language === 'zh' ? '请选择当前项目的本地会话查看流程。' : language === 'ja' ? 'プロジェクトのローカルチャットを選択してください。' : 'Select a local chat in this project to view its workflows.'}</p>)}
 
       {rightPanelTab === 'project-knowledge' && <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3"><ProjectKnowledgePanel /></div>}
 

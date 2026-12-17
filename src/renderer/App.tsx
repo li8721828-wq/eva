@@ -9,6 +9,8 @@ import { Sidebar } from '@/components/sidebar/Sidebar'
 import { ChatPanel } from '@/components/chat/ChatPanel'
 import { ToastViewport } from '@/components/ToastViewport'
 import { TaskArtifactCenter } from '@/components/tasks/TaskArtifactCenter'
+import { DesktopBrowserPanel } from '@/components/layout/DesktopBrowserPanel'
+import type { DesktopBrowserState } from '../shared/desktop-browser'
 import { TaskWorkspacePanel } from '@/components/tasks/TaskWorkspacePanel'
 import { SymposiumWorkspace } from '@/components/symposium/SymposiumWorkspace'
 import { CostCenter } from '@/components/cost/CostCenter'
@@ -156,7 +158,9 @@ const App: React.FC = () => {
   const [viewportWidth, setViewportWidth] = useState(window.innerWidth)
   const [viewportHeight, setViewportHeight] = useState(window.innerHeight)
   const railRef = useRef<HTMLElement>(null)
-  const layout = workspaceLayout(viewportWidth, sidebarCollapsed, sidebarWidth, terminalVisible ? terminalWidth : rightPanelWidth, terminalVisible)
+  const [browserConversation, setBrowserConversation] = useState<string | null>(null)
+  const showBrowser = Boolean(currentConversationId && currentConversationId === browserConversation && !terminalVisible && !workspaceExpanded)
+  const layout = workspaceLayout(viewportWidth, sidebarCollapsed, sidebarWidth, terminalVisible ? terminalWidth : showBrowser ? Math.max(480, rightPanelWidth) : rightPanelWidth, terminalVisible)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   const sidebarWidthRef = useRef(sidebarWidth)
   const rightPanelWidthRef = useRef(rightPanelWidth)
@@ -297,10 +301,30 @@ const App: React.FC = () => {
     }
   }, [theme])
 
+  const [pages, setPages] = useState<Record<string, DesktopBrowserState>>({})
+
+  const openBrowserRail = useCallback((id: string) => {
+    setBrowserConversation(id)
+    useAppStore.setState({ rightPanelVisible: true, terminalVisible: false, workspaceExpanded: false })
+  }, [])
+  useEffect(() => window.eva.desktopBrowser?.onChanged((_event, page) => {
+    if (page.closed) {
+      setPages(current => {
+        const next = { ...current }
+        delete next[page.conversationId]
+        return next
+      })
+      setBrowserConversation(current => current === page.conversationId ? null : current)
+      return
+    }
+    setPages(current => ({ ...current, [page.conversationId]: page }))
+    if (page.reveal && useChatStore.getState().currentConversationId === page.conversationId) openBrowserRail(page.conversationId)
+  }), [openBrowserRail])
+
   const projectName = useWorkspaceStore(state => state.workspaces.find(item => item.id === state.activeWorkspaceId)?.name)
   const [compactNote, setCompactNote] = useState(false)
   const copy = shellCopy[language]
-  const expanded = currentView === 'chat' && rightPanelVisible && workspaceExpanded && !terminalVisible
+  const expanded = currentView === 'chat' && rightPanelVisible && workspaceExpanded && !terminalVisible && !showBrowser
   const showRightPanel = currentView === 'chat' && (rightPanelVisible || terminalVisible)
   const noteHeight = Math.min(taskNoteHeight ?? (compactNote ? 310 : Math.round((layout.railWidth - 26) * 1.618)), Math.max(240, viewportHeight - 84))
   useEffect(() => {
@@ -328,7 +352,7 @@ const App: React.FC = () => {
       <div className="flex flex-1 flex-col min-w-0">
         <div className={settingsOpen ? 'hidden' : 'relative flex min-h-0 min-w-0 flex-1'} aria-hidden={settingsOpen || undefined}>
           <div className="min-h-0 min-w-0 flex-1 overflow-hidden" style={expanded ? { visibility: 'hidden' } : undefined} aria-hidden={expanded || undefined}>
-            {currentView === 'artifacts' ? <TaskArtifactCenter /> : currentView === 'symposium' ? <SymposiumWorkspace /> : currentView === 'cost' ? <CostCenter /> : <ChatPanel className="h-full" />}
+            {currentView === 'artifacts' ? <TaskArtifactCenter /> : currentView === 'symposium' ? <SymposiumWorkspace /> : currentView === 'cost' ? <CostCenter /> : <ChatPanel className="h-full" onOpenBrowser={window.eva.desktopBrowser && currentConversationId ? () => openBrowserRail(currentConversationId) : undefined} />}
           </div>
 
           {/* The task workspace toggle lives in the chat header; a closed rail leaves no strip behind. */}
@@ -337,9 +361,12 @@ const App: React.FC = () => {
           {showRightPanel && (
             <>
             {layout.overlay && !expanded && <div className="absolute inset-0 z-30 bg-black/20" aria-hidden="true" />}
-            {terminalVisible && !layout.overlay && <ResizeHandle target="terminal-width" onPointerDown={startResize} />}
-            <aside ref={railRef} role={expanded ? 'region' : layout.overlay ? 'dialog' : undefined} aria-modal={layout.overlay && !expanded || undefined} className={`eva-utility-rail flex min-h-0 shrink-0 flex-col ${expanded ? 'eva-workspace-expanded absolute inset-0 z-40' : layout.overlay ? 'eva-utility-drawer absolute inset-y-0 right-0 z-40' : ''}`} style={expanded ? undefined : { width: layout.railWidth }} aria-label={terminalVisible ? copy.terminal : copy.workspace}>
-              {terminalVisible ? (
+            {!layout.overlay && (terminalVisible || showBrowser) && <ResizeHandle target={terminalVisible ? "terminal-width" : "right-panel"} onPointerDown={startResize} />}
+            <aside ref={railRef} role={expanded ? 'region' : layout.overlay ? 'dialog' : undefined} aria-modal={layout.overlay && !expanded || undefined} className={`eva-utility-rail flex min-h-0 shrink-0 flex-col ${expanded ? 'eva-workspace-expanded absolute inset-0 z-40' : layout.overlay ? 'eva-utility-drawer absolute inset-y-0 right-0 z-40' : ''}`} style={expanded ? undefined : { width: layout.railWidth }} aria-label={showBrowser ? undefined : terminalVisible ? copy.terminal : copy.workspace}>
+              {showBrowser && currentConversationId ? <DesktopBrowserPanel key={currentConversationId}
+                conversationId={currentConversationId} page={pages[currentConversationId]}
+                covered={Boolean(settingsOpen || agentManagerOpen || activeResize)}
+                onClose={() => setBrowserConversation(null)} /> : terminalVisible ? (
                 <>
                   <Suspense fallback={<LazyFallback className="h-56" />}>
                     <TerminalPanel height={Math.min(terminalHeight, Math.max(TERMINAL_MIN_HEIGHT, viewportHeight - 100))} className="shrink-0" />

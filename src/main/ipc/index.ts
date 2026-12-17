@@ -20,6 +20,7 @@ import { registerProjectKnowledgeHandlers } from './project-knowledge'
 import { registerLongTermMemoryHandlers } from './long-term-memory'
 import { registerSkillHandlers } from './skill'
 import { registerPurposeHandlers } from './purpose'
+import { registerComplexDeliveryHandlers } from './complex-delivery'
 
 export type Services = ApplicationServices
 
@@ -32,6 +33,7 @@ export function registerAllIpcHandlers(services?: Services): void {
         fileService: services.fileService,
         terminalService: services.terminalService,
         memoryAgent: services.memoryAgent,
+        complexDelivery: services.complexDelivery,
       }
     : undefined
 
@@ -66,4 +68,5 @@ export function registerAllIpcHandlers(services?: Services): void {
   registerLongTermMemoryHandlers()
   registerSkillHandlers()
   registerPurposeHandlers(services)
+  registerComplexDeliveryHandlers(services)
 }

@@ -28,9 +28,8 @@ export function isExecutionEngineConfig(
         config.maxModelCalls >= 1 &&
         config.maxModelCalls <= 10000)) &&
     (config.maxOutputTokens === undefined ||
-      (Number.isInteger(config.maxOutputTokens) &&
-        config.maxOutputTokens >= 256 &&
-        config.maxOutputTokens <= 131072)) &&
+      (Number.isSafeInteger(config.maxOutputTokens) &&
+        config.maxOutputTokens >= 1)) &&
     config.nodePath.trim().length > 0 &&
     config.nodePath.length <= 4096 &&
     !/[\r\n\0]/u.test(config.nodePath)

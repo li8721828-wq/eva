@@ -284,7 +284,7 @@ describe('AgentRunner adaptive tool budget', () => {
     })) events.push(event)
 
     expect(request).toBe(2)
-    expect(requestedMaxTokens).toEqual(Array(2).fill(outputTokenBudget ?? 4096))
+    expect(requestedMaxTokens).toEqual(Array(2).fill(outputTokenBudget))
     expect(events.find((event) => event.type === 'done')).toMatchObject({
       content: 'The first part completes here.',
       finishReason: 'stop',

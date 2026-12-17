@@ -59,13 +59,17 @@ describe('model output budget', () => {
   const profile = inferModelCapabilities('custom', 'deepseek-v4-flash')
   const harness = { id: 'deepseek-harness' as const }
 
-  it('keeps legacy defaults and clamps a model override to the connection limit', () => {
-    expect(resolveModelOutputBudget(profile, harness, true)).toBe(16_384)
-    expect(resolveModelOutputBudget(profile, undefined, true)).toBe(8_192)
+  it('leaves unknown auto limits to the provider and honors declared or explicit limits', () => {
+    expect(resolveModelOutputBudget(profile, harness, true)).toBeUndefined()
+    expect(resolveModelOutputBudget(profile, undefined, true)).toBeUndefined()
+    expect(resolveModelOutputBudget(profile, undefined, false)).toBeUndefined()
+    expect(resolveModelOutputBudget(profile, { id: 'eva', maxOutputTokens: 16_384 }, false)).toBeUndefined()
+    expect(resolveModelOutputBudget({ ...profile, maxOutputTokens: 393_216 }, harness, true)).toBe(393_216)
+    expect(resolveModelOutputBudget(profile, { ...harness, maxOutputTokens: 48_000 }, true)).toBe(48_000)
     const configured = { ...profile, outputTokenBudget: 65_536, maxOutputTokens: 32_768 }
     expect(resolveModelOutputBudget(configured, harness, true)).toBe(32_768)
     expect(resolveModelOutputBudget(configured, undefined, false)).toBe(32_768)
-    expect(resolveModelOutputBudget({ ...configured, contextWindowTokens: 32_000 }, harness, true)).toBe(8_000)
+    expect(resolveModelOutputBudget({ ...configured, contextWindowTokens: 32_000 }, harness, true)).toBe(19_712)
   })
 
   it('preserves output metadata and overrides across tool probes', () => {

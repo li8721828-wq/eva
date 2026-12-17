@@ -80,7 +80,8 @@ export interface AgentConfig {
 export interface AgentEvent {
   /** Only set for reasoning explicitly returned in the provider response. */
   reasoningSource?: 'provider-response'
-  type: 'text' | 'text_reset' | 'reasoning' | 'tool_call' | 'tool_result' | 'thinking' | 'error' | 'done' | 'native_event'
+  type: 'text' | 'text_reset' | 'reasoning' | 'tool_call' | 'tool_result' | 'thinking' | 'error' | 'done' | 'native_event' | 'request_status'
+  requestStatus?: import('./provider').ProviderRequestStatus
   nativeEvent?: NativeAgentEvent
   content?: string
   /** Drop provisional streamed text instead of retaining it as a progress update. */

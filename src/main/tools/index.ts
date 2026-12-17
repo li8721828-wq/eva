@@ -27,10 +27,15 @@ import type { ProviderRegistry } from '../providers'
 export interface ToolContext {
   signal?: AbortSignal
   conversationId?: string
+  complexDeliveryMessageId?: string
   workspacePath: string
   fileAccessGrants?: FileAccessGrant[]
   fullFilesystemAccess?: boolean
   supportsVisionInput?: boolean
+  browserWindow?: import('electron').BrowserWindow
+  harnessBrowserAccess?: import('../../shared/browser-access').HarnessBrowserAccess
+  /** Canonical address from this run's recent user messages. Only an exact open may use it. */
+  userBrowserUrl?: string
   fileService: FileService
   terminalService: TerminalService
   allowedModelPoolIds?: string[]

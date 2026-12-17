@@ -192,14 +192,14 @@ export function ExecutionEnginePanel() {
               <Input
                 id="execution-engine-output"
                 type="number"
-                min={256}
-                max={131072}
-                value={draft.maxOutputTokens ?? 16384}
+                min={1}
+                placeholder={language === 'zh' ? '自动 · 按模型能力' : language === 'ja' ? '自動 · モデルに従う' : 'Auto · follow model'}
+                value={draft.maxOutputTokens ?? ''}
                 disabled={saving}
                 onChange={(event) => {
                   setDraft({
                     ...draft,
-                    maxOutputTokens: Number(event.target.value),
+                    maxOutputTokens: event.target.value ? Number(event.target.value) : undefined,
                   })
                   setSaved(false)
                 }}

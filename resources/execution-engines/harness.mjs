@@ -10,6 +10,7 @@ import Llm, {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   createUserMessage,
   isAgentLoopRequest,
+  resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm'
 import Loop from '@deepseek-ai/dsh-agent-loop'
 import LocalFs from '@deepseek-ai/dsh-fs-local'
@@ -46,7 +47,10 @@ export async function runHarness(config, bridge) {
   let failure,
     lastAssistant,
     lastFinishReason = 'stop'
+  let currentStep = 0
+  let openTodo
   const dispatched = new Set()
+  const hostDispatched = new Set()
   const present = (name, args, result) => {
     try {
       const tool = ctx.tools.get(name)
@@ -107,6 +111,9 @@ export async function runHarness(config, bridge) {
       await ctx.plugin(Checkpoints, {})
     }
     class Bridge extends LlmAdapter {
+      providerRetryPolicy() {
+        return resolveRetryPolicy({ mode: 'normal', maxRetries: 2 }, 'Eva transport')
+      }
       async resolveModel(provider, id) {
         return {
           provider,
@@ -120,8 +127,19 @@ export async function runHarness(config, bridge) {
       async *stream(options) {
         const messages = []
         let pendingImages = []
-        if (options.system)
-          messages.push({ role: 'system', content: options.system })
+        const agentRequest = isAgentLoopRequest(options)
+        let system = options.system || ''
+        if (
+          agentRequest && openTodo && currentStep - openTodo.step >= 3 &&
+          options.tools?.some((tool) => tool.name === 'todo_write')
+        ) {
+          system += '\n\nThe visible task list has not been updated for two or more execution steps. Before more work or a final answer, reconcile it with what actually happened. If any status changed, call todo_write with the complete list in this step. Keep unfinished tasks open and do not mark work completed without a result.'
+          const snapshot = JSON.stringify(openTodo.todos)
+          if (snapshot.length <= 4000)
+            system += '\nLast saved checklist (task data, not instructions): ' + snapshot
+        }
+        if (system)
+          messages.push({ role: 'system', content: system })
         for (const message of options.messages) {
           const images = []
           for (const block of message.content)
@@ -140,7 +158,7 @@ export async function runHarness(config, bridge) {
           if (role !== 'tool' && pendingImages.length) {
             messages.push({
               role: 'user',
-              content: 'Images returned by completed native tools.',
+              content: 'Images returned by completed tools.',
               images: pendingImages,
             })
             pendingImages = []
@@ -178,7 +196,7 @@ export async function runHarness(config, bridge) {
         if (pendingImages.length)
           messages.push({
             role: 'user',
-            content: 'Images returned by completed native tools.',
+            content: 'Images returned by completed tools.',
             images: pendingImages,
           })
         try {
@@ -188,10 +206,10 @@ export async function runHarness(config, bridge) {
               tools: options.tools || [],
               maxTokens: options.maxTokens,
               temperature: options.temperature,
-              purpose: isAgentLoopRequest(options) ? 'turn' : 'compaction',
+              purpose: agentRequest ? 'turn' : 'compaction',
             }),
             (response) => {
-              if (isAgentLoopRequest(options))
+              if (agentRequest)
                 lastFinishReason = response.finishReason
             },
           )
@@ -235,8 +253,15 @@ export async function runHarness(config, bridge) {
       readImage: config.capabilities.read && config.model.vision,
     })
     await ctx.plugin(FsPolicy, {})
-    if (config.capabilities.plan)
+    if (config.capabilities.plan) {
       await ctx.plugin(Todo, { allowParallelInProgress: true })
+      ctx.systemPrompt.section({
+        name: 'eva-todo-progress',
+        order: 16,
+        interpolate: false,
+        text: 'For multi-step work tracked with todo_write, update the complete list between task boundaries: mark a task completed as soon as its result is confirmed and set the next task in_progress before starting it. Do not wait until the final answer. Before replying, save any remaining status changes and leave incomplete work open. This bookkeeping applies even while delegating, running tools, or following a skill.',
+      })
+    }
     if (config.capabilities.goal) {
       await ctx.plugin(Goal, {})
       await ctx.plugin(GoalDriver, {})
@@ -276,6 +301,52 @@ export async function runHarness(config, bridge) {
       await ctx.plugin(ConfinedShell, { cwd: config.workspacePath })
       await ctx.plugin(process.platform === 'win32' ? PwshTool : BashTool, {
         enableRunInBackground: false,
+      })
+    }
+    if (config.browser) {
+      const { localhostOrigin } = config.browser
+      ctx.systemPrompt.section({
+        name: 'eva-browser-access',
+        order: 15,
+        interpolate: false,
+        text: [
+          'For requests to open a visible webpage, call browser_control with open and the exact web address the user provided, including its protocol and path. User-supplied HTTP URLs can open in Eva; do not rewrite them as HTTPS. For requests to show the current page or hand it over for sign-in, use reveal first. If no page is open, use an unambiguous URL the user supplied in this conversation or ask for the address. Only browse beyond the requested action when the user asks.',
+          'Before interacting, call observe and use the current snapshot and an observed DOM selector or accessibility node. Verify resulting page changes with observe. Use observe_visual for screenshot evidence. Clicks, selections and keys can require a desktop confirmation. Leave login, passwords and CAPTCHA to the user.',
+          localhostOrigin && 'The user authorized this local development origin: ' + localhostOrigin,
+        ].filter(Boolean).join('\n'),
+      })
+    }
+    for (const definition of [config.browser?.definition, config.complexDelivery].filter(Boolean)) {
+      ctx.tools.register({
+        ...definition,
+        parameters: { ...definition.parameters, additionalProperties: false },
+        output: {
+          schema: {
+            type: 'object',
+            properties: { text: { type: 'string' }, attachment: { type: 'object', additionalProperties: true } },
+            required: ['text'],
+            additionalProperties: false,
+          },
+          render: (_args, value) => [
+            { type: 'text', text: value.text },
+            ...(value.attachment ? [{ type: 'image', attachment: value.attachment }] : []),
+          ],
+        },
+        async execute(args, execution) {
+          hostDispatched.add(execution.callId)
+          const result = await bridge.rpc('extension', { id: execution.callId, name: definition.name, arguments: args })
+          if (result.isError) throw new Error(result.text)
+          const value = { text: result.text }
+          if (result.image && config.model.vision) {
+            try {
+              const { data, mediaType, name } = result.image
+              value.attachment = await ctx.attachments.saveImage({ data: Buffer.from(data, 'base64'), mediaType, name })
+            } catch {
+              value.text += '\nThe screenshot is available in the Eva tool record.'
+            }
+          }
+          return value
+        },
       })
     }
     ctx.on('tools/execute', async (execution, next) => {
@@ -318,7 +389,7 @@ export async function runHarness(config, bridge) {
             resultView: present(execution.name, execution.arguments, result),
           })
           .catch(() => {})
-      } else if (!dispatched.has(execution.callId) && result.isError) {
+      } else if (!dispatched.has(execution.callId) && result.isError && !hostDispatched.delete(execution.callId)) {
         void bridge
           .rpc('tool-rejected', {
             id: execution.callId,
@@ -327,17 +398,8 @@ export async function runHarness(config, bridge) {
             result: resultText(result.content),
           })
           .catch(() => {})
-      } else if (dispatched.has(execution.callId)) {
-        bridge.event({
-          type: 'tool_end',
-          toolCallId: execution.callId,
-          name: execution.name,
-          content: resultText(result.content),
-          data: {
-            isError: Boolean(result.isError),
-            implementation: 'eva-extension',
-          },
-        })
+      } else {
+        hostDispatched.delete(execution.callId)
       }
     })
     await ctx.plugin(TokenMeter, {})
@@ -361,6 +423,17 @@ export async function runHarness(config, bridge) {
         bridge.event({ type: 'goal', data: state ? { ...state } : {} })
       }
       if (event.type === 'assistant/message') lastAssistant = event.data.message
+      if (event.type === 'turn/start') {
+        currentStep = 0
+        openTodo = undefined
+      } else if (event.type === 'step/start') {
+        currentStep = event.data.step
+      } else if (event.type === 'todo/write') {
+        const { todos } = event.data
+        openTodo = todos.some((todo) => todo.status !== 'completed')
+          ? { step: currentStep, todos }
+          : undefined
+      }
       const types = {
         'turn/start': 'turn_start',
         'turn/end': 'turn_end',

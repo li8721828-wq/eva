@@ -24,6 +24,10 @@ function safeBaseUrl(value?: string): string {
  * stay below for diagnosis.
  */
 const FAILURE_GUIDANCE: Record<string, { headline: string; advice: string }> = {
+  server_error: {
+    headline: '模型服务暂时不可用',
+    advice: '等待片刻后保留已有结果继续，或切换其他模型连接。',
+  },
   network: {
     headline: '无法连接模型服务',
     advice: '检查该连接的 baseUrl、代理与 DNS 设置；若只有这个模型失败，再核对模型名称和工具调用兼容性。',

@@ -135,9 +135,17 @@ app.on('window-all-closed', () => {
   }
 })
 
-app.on('before-quit', () => {
+let completingQuit = false
+app.on('before-quit', event => {
+  if (completingQuit) return
+  event.preventDefault()
+  completingQuit = true
   // MCP stdio transports own child processes and must be closed with the app.
-  void applicationServices?.mcpClientManager.dispose()
-  void stopAppServer()
-  mainWindow = null
+  const cleanup = Promise.allSettled([applicationServices?.complexDelivery?.dispose(), applicationServices?.mcpClientManager.dispose(), stopAppServer()])
+  let timer: ReturnType<typeof setTimeout>
+  void Promise.race([cleanup, new Promise(resolve => { timer = setTimeout(resolve, 5000) })]).finally(() => {
+    clearTimeout(timer)
+    mainWindow = null
+    app.quit()
+  })
 })

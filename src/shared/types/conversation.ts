@@ -1,3 +1,4 @@
+import type { HarnessBrowserAccess } from '../browser-access'
 import type { AgentConfig } from './agent'
 import type { FileAccessGrant } from './file-access'
 import type { AgentSymposium } from './symposium'
@@ -50,6 +51,7 @@ export interface Conversation {
   accessScope?: 'workspace' | 'full'
   permissionLevel?: ConversationPermissionLevel
   fileAccessGrants?: FileAccessGrant[]
+  harnessBrowserAccess?: HarnessBrowserAccess | null
   /** Controls whether this conversation may use the project's semantic index dimensions. */
   multiDimensionalIndexEnabled?: boolean
   /** Base Git repository used by this conversation, when its workspace is a Git project. */
@@ -286,6 +288,7 @@ export interface ToolApprovalRequest {
   /** Workspace the call targets; used to render the approval card. */
   workspacePath: string
   /** Why this call was classified as approval-required. */
+  onceOnly?: boolean
   category: 'file-access' | 'workspace-write' | 'terminal-command' | 'mcp-call' | 'browser-control' | 'other'
   /** A short, user-facing summary of the operation. */
   summary: string
@@ -316,6 +319,7 @@ export interface AskUserRequest {
 }
 
 export interface ChatStreamEvent {
+  requestStatus?: import('./provider').ProviderRequestStatus
   /** Original draft when setup failed before the user message was acknowledged. */
   unsavedMessageId?: string
   reasoningSource?: 'provider-response'
@@ -325,7 +329,7 @@ export interface ChatStreamEvent {
   /** The Agent actually selected for this response by the main process. */
   agentId?: string
   agentName?: string
-  type: 'thinking' | 'reasoning_delta' | 'text_delta' | 'text_reset' | 'tool_call_start' | 'tool_call_delta' | 'tool_result' | 'execution_timeline' | 'progress' | 'goal_confirmation' | 'tool_approval_request' | 'tool_approval_closed' | 'permissions_changed' | 'ask_user_request' | 'ask_user_closed' | 'done' | 'error' | 'native_event'
+  type: 'thinking' | 'reasoning_delta' | 'text_delta' | 'text_reset' | 'tool_call_start' | 'tool_call_delta' | 'tool_result' | 'execution_timeline' | 'progress' | 'goal_confirmation' | 'tool_approval_request' | 'tool_approval_closed' | 'permissions_changed' | 'ask_user_request' | 'ask_user_closed' | 'done' | 'error' | 'native_event' | 'request_status'
   messageId?: string
   content?: string
   /** True only when provisional text was protocol markup and must be discarded. */

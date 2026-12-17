@@ -11,6 +11,7 @@ export class ExecutionEngineError extends Error {
 export interface EngineRequest {
   method:
     | 'provider-reasoning'
+    | 'provider-status'
     | 'event'
     | 'model'
     | 'extension'
@@ -25,6 +26,7 @@ export interface EngineRequest {
   reject(error: { message: string; code?: string; status?: number }): void
   chunk(chunk: ChatChunk): void
   providerReasoning(content: string): void
+  providerStatus(status: import('../../shared/types/provider').ProviderRequestStatus): void
 }
 
 /** One isolated framework session per Eva run. No credentials cross this boundary. */
@@ -112,7 +114,7 @@ export async function* executionEngineRequests(options: {
         })
         notify()
       } else if (message.type === 'request') {
-        if (message.method === 'provider-reasoning') throw new Error('Host-only provider event')
+        if (message.method === 'provider-reasoning' || message.method === 'provider-status') throw new Error('Host-only provider event')
         queue.push(message)
         notify()
       } else if (message.type === 'done') {
@@ -156,6 +158,7 @@ export async function* executionEngineRequests(options: {
       if (
         ![
           'provider-reasoning',
+          'provider-status',
           'event',
           'model',
           'extension',
@@ -176,6 +179,11 @@ export async function* executionEngineRequests(options: {
         respond: (result) => send({ type: 'response', id: message.id, result }),
         reject: (error) => send({ type: 'response', id: message.id, error }),
         chunk: (chunk) => send({ type: 'chunk', id: message.id, chunk }),
+        providerStatus: (status) => {
+          if (options.signal.aborted || finished) return
+          queue.push({ type: 'request', id: 0, method: 'provider-status', params: { status } })
+          notify()
+        },
         providerReasoning: (content) => {
           if (options.signal.aborted || finished || !content) return
           queue.push({ type: 'request', id: 0, method: 'provider-reasoning', params: { content } })

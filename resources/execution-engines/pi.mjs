@@ -141,6 +141,18 @@ export async function runPi(config, bridge) {
       return result
     },
   }))
+  if (config.complexDelivery) {
+    const definition = config.complexDelivery
+    tools.push({
+      ...definition,
+      label: 'Complex delivery',
+      execute: async (id, args) => {
+        dispatched.add(id)
+        const result = await bridge.rpc('extension', { id, name: definition.name, arguments: args })
+        return { content: [{ type: 'text', text: result.text }], details: {}, isError: result.isError }
+      },
+    })
+  }
   const stream = (_model, context, _options, purpose = 'turn') => {
     const events = createAssistantMessageEventStream()
     void (async () => {

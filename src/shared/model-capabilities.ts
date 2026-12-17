@@ -7,19 +7,17 @@ export function isOutputTokenLimit(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
-/** Per-model budgets override engine defaults. Provider and context ceilings still apply. */
+/** Auto follows declared provider limits, or omits the wire limit when unknown. */
 export function resolveModelOutputBudget(
   profile: ModelCapabilityProfile,
   engine: Pick<ExecutionEngineConfig, 'id' | 'maxOutputTokens'> | undefined,
-  reasoning: boolean,
-): number {
-  const native = engine && engine.id !== 'eva'
-  const fallback = native ? engine.maxOutputTokens ?? 16_384 : reasoning ? 8_192 : DEFAULT_MAX_TOKENS
-  const requested = isOutputTokenLimit(profile.outputTokenBudget) ? profile.outputTokenBudget : fallback
+  _reasoning: boolean,
+): number | undefined {
+  const engineLimit = engine?.id !== 'eva' ? engine?.maxOutputTokens : undefined
+  const requested = [profile.outputTokenBudget, engineLimit, profile.maxOutputTokens].find(isOutputTokenLimit)
+  if (requested === undefined) return undefined
   const contextWindow = isOutputTokenLimit(profile.contextWindowTokens) ? profile.contextWindowTokens : getModelContextWindowTokens(profile.modelId)
-  const contextLimit = native
-    ? Math.max(256, Math.floor(contextWindow / 4))
-    : Math.max(1, contextWindow - CONTEXT_SAFETY_RESERVE_TOKENS - DEFAULT_MAX_TOKENS)
+  const contextLimit = Math.max(1, contextWindow - CONTEXT_SAFETY_RESERVE_TOKENS - DEFAULT_MAX_TOKENS)
   return Math.min(requested, contextLimit, isOutputTokenLimit(profile.maxOutputTokens) ? profile.maxOutputTokens : Infinity)
 }
 

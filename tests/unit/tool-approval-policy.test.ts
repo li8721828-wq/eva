@@ -12,6 +12,7 @@ import {
 } from '../../src/main/services/tool-approval-policy'
 import type { ToolApprovalRequest } from '../../src/main/agent-engine/agent-runner'
 import type { BrowserWindow } from 'electron'
+import { createLocalExecutionPolicy, executionApproval } from '../../src/main/services/execution-policy'
 
 // Names as registered by `createToolRegistry` in src/main/tools. The approval
 // sets are keyed by these exact strings; a rename must update both sides or the
@@ -48,6 +49,65 @@ const REGISTERED_READ_ONLY_TOOLS = [
 ]
 
 describe('tool approval policy', () => {
+  it('skips repeated browser cards only for a full-access conversation in its owning desktop window', async () => {
+    const conversationId = 'browser-full-access'
+    const send = vi.fn()
+    let destroyed = false
+    const window = { isDestroyed: () => destroyed, webContents: { id: 77, send } } as unknown as BrowserWindow
+    const stored = { toolApproval: { policy: 'paranoid' as const, timeoutMs: 100 } }
+    const full = createLocalExecutionPolicy(stored, { conversationId, window, conversation: { permissionLevel: 'full-access' } })
+    const approve = executionApproval(full)!
+    const click: ToolApprovalRequest = {
+      toolCall: { id: 'click', name: 'browser_control', arguments: { action: 'interact', interaction: 'ax_click', accessibilityNodeId: '836' } },
+      workspacePath: '', browserClick: true,
+    }
+    for (const [id, interaction] of [['click', 'ax_click'], ['key', 'press_key'], ['select', 'select']]) {
+      await expect(approve({ ...click, toolCall: { ...click.toolCall, id, arguments: { ...click.toolCall.arguments, interaction } } }))
+        .resolves.toEqual({ approved: true })
+    }
+    expect(send).not.toHaveBeenCalled()
+    expect(stored.toolApproval.policy).toBe('paranoid')
+    const relay = vi.fn(() => true)
+    setApprovalRelay(conversationId, relay)
+    try {
+      await expect(approve(click)).resolves.toMatchObject({ approved: false })
+      expect(relay).not.toHaveBeenCalled()
+    } finally {
+      setApprovalRelay(conversationId, null)
+    }
+    destroyed = true
+    await expect(approve(click)).resolves.toMatchObject({ approved: false })
+    await expect(executionApproval({ automation: full.automation })!(click)).resolves.toMatchObject({ approved: false })
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('requires an owning-window decision for each Harness click with approval policy off', async () => {
+    const conversationId = 'harness-browser-click'
+    const events: any[] = []
+    const window = { isDestroyed: () => false, webContents: { id: 77, send: (_channel: string, event: any) => events.push(event) } } as unknown as BrowserWindow
+    const approve = createLocalToolApproval({ conversationId, window, config: { policy: 'off', timeoutMs: 2000 } })
+    const request: ToolApprovalRequest = {
+      toolCall: { id: 'click-1', name: 'browser_control', arguments: { action: 'interact', interaction: 'click', selector: '#submit', confirmSubmit: true } },
+      workspacePath: '', browserClick: true,
+    }
+    try {
+      const first = approve(request)
+      const card = events.at(-1)?.toolApproval
+      expect(card).toMatchObject({ category: 'browser-control', onceOnly: true })
+      expect(resolvePendingApproval(card.id, true, undefined, 'once', { conversationId, webContentsId: 78 })).toBe(false)
+      expect(resolvePendingApproval(card.id, true, undefined, 'session', { conversationId, webContentsId: 77 })).toBe(true)
+      await expect(first).resolves.toEqual({ approved: true })
+      const second = approve({ ...request, toolCall: { ...request.toolCall, id: 'click-2' } })
+      const next = events.at(-1)?.toolApproval
+      expect(next.id).not.toBe(card.id)
+      expect(resolvePendingApproval(next.id, false, undefined, 'once', { conversationId, webContentsId: 77 })).toBe(true)
+      await expect(second).resolves.toMatchObject({ approved: false })
+    } finally {
+      rejectAllPendingApprovalsForConversation(conversationId, 'Test cleanup')
+      clearSessionApprovals(conversationId)
+    }
+  })
+
   it('publishes the actual deadline and closes an expired card without repeating the same write', async () => {
     vi.useFakeTimers()
     const events: any[] = []

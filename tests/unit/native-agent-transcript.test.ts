@@ -108,8 +108,44 @@ it('projects SDK goal and todo state without inferring completion from narration
   ])
   const html = render(transcript)
   expect(html).toContain('active')
-  expect(html).toContain('pending')
+  expect(html).toContain('待开始')
+  expect(html).toContain('部分任务未确认完成')
   expect(html).toContain('Verify tests')
+})
+it('labels an old Harness checklist until the next SDK update without changing recorded statuses', () => {
+  const initial = [
+    { content: 'Read files', status: 'in_progress' },
+    { content: 'Review results', status: 'pending' },
+  ]
+  const updated = [
+    { content: 'Read files', status: 'completed' },
+    { content: 'Review results', status: 'in_progress' },
+  ]
+  const records = events('deepseek-harness', [
+    { type: 'todo', data: { todos: initial } },
+    { type: 'step_end' },
+    { type: 'step_end' },
+    { type: 'compaction_end' },
+    { type: 'step_end' },
+    { type: 'todo', data: { todos: updated } },
+  ])
+  const snapshot = (count: number) => ({ ...records, events: records.events.slice(0, count) })
+  const fresh = render(snapshot(4), '', true)
+  expect(fresh).toContain('进行中')
+  expect(fresh).not.toContain('清单近期未更新')
+  const stale = render(snapshot(5), '', true)
+  expect(stale).toContain('清单近期未更新')
+  expect(stale).toContain('上次进行中')
+  expect(stale).not.toContain('已完成')
+  const staleList = stale.slice(stale.indexOf('aria-label="Harness 任务列表"'))
+  expect(staleList).not.toContain('animate-spin')
+  const refreshed = render(records, '', true)
+  expect(refreshed).toContain('已完成')
+  expect(refreshed).not.toContain('清单近期未更新')
+  expect(refreshed.match(/aria-label="Harness 任务列表"/g)).toHaveLength(1)
+  const ended = render(records)
+  expect(ended).toContain('完成未确认')
+  expect(ended).not.toContain('animate-spin')
 })
 it('retains separate reused-ID attempts and message/tool namespaces', () => {
   const items = projectNativeTranscript(

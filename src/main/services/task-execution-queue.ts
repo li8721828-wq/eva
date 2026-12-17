@@ -20,7 +20,7 @@ export interface TaskQueueResult {
 
 export interface TaskQueueUpdate {
   conversationId: string
-  kind: 'expert' | 'goal'
+  kind: 'expert' | 'goal' | 'delivery'
   state: TaskQueueState
   attempt: number
   maxAttempts: number
@@ -34,7 +34,7 @@ export interface TaskQueueUpdate {
 
 export interface TaskQueueJob {
   conversationId: string
-  kind: 'expert' | 'goal'
+  kind: 'expert' | 'goal' | 'delivery'
   run: (attempt: number) => Promise<TaskQueueResult>
   maxAttempts?: number
   /** Higher priority jobs are admitted before lower priority jobs. */

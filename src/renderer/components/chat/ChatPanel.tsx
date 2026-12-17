@@ -10,8 +10,10 @@ import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/Badge'
 import { MessageList } from './MessageList'
 import { InputBar } from './InputBar'
+import { ChatRunStatus } from './ChatRunStatus'
+import { ChatErrorPanel } from './ChatErrorPanel'
 import { TeamCollaborationPanel } from './TeamCollaborationPanel'
-import { Bot, AlertCircle, ShieldAlert, Terminal, PanelRight, PanelRightClose, X, UsersRound, Square, GitBranch, ShieldCheck, Pin } from 'lucide-react'
+import { Bot, AlertCircle, ShieldAlert, Terminal, PanelRight, PanelRightClose, X, UsersRound, Square, GitBranch, ShieldCheck, Pin, Globe } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Select } from '@/components/ui/Select'
 import { useSymposiumStore } from '@/stores/use-symposium-store'
@@ -22,6 +24,7 @@ import type { QqRemoteStatus } from '../../../shared/types/qq'
 
 export interface ChatPanelProps {
   className?: string
+  onOpenBrowser?: () => void
 }
 
 const QQ_CONNECTION_PRESENTATION: Record<QqRemoteStatus['state'], { label: string; className: string }> = {
@@ -32,7 +35,7 @@ const QQ_CONNECTION_PRESENTATION: Record<QqRemoteStatus['state'], { label: strin
   error: { label: '连接异常', className: 'bg-rose-500' },
 }
 
-export function ChatPanel({ className }: ChatPanelProps) {
+export function ChatPanel({ className, onOpenBrowser }: ChatPanelProps) {
   const { currentConversation, currentConversationId, error, setError, setConversationGitBranch, setConversationSymposium } = useChatStore(useShallow(s => ({ currentConversation: s.conversations.find(c => c.id === s.currentConversationId), currentConversationId: s.currentConversationId, error: s.error, setError: s.setError, setConversationGitBranch: s.setConversationGitBranch, setConversationSymposium: s.setConversationSymposium })))
   const agents = useAgentStore(s => s.agents)
   const { workMode, terminalVisible, toggleTerminal, rightPanelVisible, toggleRightPanel, language } = useAppStore(useShallow(s => ({ workMode: s.workMode, terminalVisible: s.terminalVisible, toggleTerminal: s.toggleTerminal, rightPanelVisible: s.rightPanelVisible, toggleRightPanel: s.toggleRightPanel, language: s.language })))
@@ -205,6 +208,11 @@ export function ChatPanel({ className }: ChatPanelProps) {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {project && <Button variant="ghost" size="sm" className="chat-purpose-entry gap-1.5" onClick={() => { useWorkspaceStore.getState().setActiveWorkspaceId(project.id); useAppStore.getState().openPurposeWorkspace() }}><Pin className="h-3.5 w-3.5" /><span>{copy.purposes}</span></Button>}
+          {onOpenBrowser && <Button variant="ghost" size="icon" className="h-8 w-8" onClick={onOpenBrowser}
+            title={language === 'zh' ? '打开浏览器' : language === 'ja' ? 'ブラウザーを開く' : 'Open browser'}
+            aria-label={language === 'zh' ? '打开浏览器' : language === 'ja' ? 'ブラウザーを開く' : 'Open browser'}>
+            <Globe className="h-4 w-4" />
+          </Button>}
           {currentConversationId && (
             <Button
               variant="ghost"
@@ -299,25 +307,13 @@ export function ChatPanel({ className }: ChatPanelProps) {
 
       <TeamCollaborationPanel />
 
-      {/* Error Banner */}
-      {error && (
-        <div className="mx-4 mt-3 bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-sm text-red-700 flex items-center gap-2">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span className="flex-1" title={error}>{error.split('\n', 1)[0]}</span>
-          <button
-            onClick={() => setError(null)}
-            aria-label="Dismiss error"
-            className="shrink-0 p-0.5 rounded text-red-400 hover:text-red-600 hover:bg-red-100 transition-colors"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      )}
+      <ChatErrorPanel key={currentConversationId ?? ''} />
 
       {/* Messages */}
       <MessageList className="flex-1" />
 
       {/* Input */}
+      <ChatRunStatus />
       <InputBar />
     </div>
   )

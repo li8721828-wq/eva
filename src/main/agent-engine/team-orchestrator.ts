@@ -16,6 +16,7 @@ import { inferModelCapabilities } from '../../shared/model-capabilities'
 import XLSX from 'xlsx'
 import type { AgentRunEventStore } from '../storage/agent-run-event-store'
 import { toolRuntimePolicy } from './tool-runtime-policy'
+import { validateTeamPlan } from './team-plan-validation'
 
 export function validateTextArtifact(filePath: string, content: string, needsSources = false): string[] {
   const failures: string[] = []
@@ -142,6 +143,7 @@ export class TeamOrchestrator {
         return
       }
 
+      validateTeamPlan(plan.subtasks)
       yield { type: 'plan_created', plan }
       this.registerDynamicWorkers(plan.dynamicAgents || [])
 
@@ -687,125 +689,117 @@ Rules:
       { role: 'user', content: planningPrompt },
     ]
 
-    const response = await provider.chatComplete(
-      {
-        model: leader.model,
-        messages: messages_,
-        temperature: leader.temperature,
-      },
-      this.abortController?.signal
-    )
-
-    // Parse the plan from LLM response
-    let parsedSubtasks: Array<{
-      id: string
-      title: string
-      description: string
-      dependencies: string[]
-      resourceKeys?: string[]
-      parallelizable?: boolean
-      priority?: number
-      requiredTools?: string[]
-      assignedRole: string
-      assignedAgentProfileId?: string
-    }> = []
-    let parsedProfiles: Array<Partial<DynamicAgentProfile>> = []
-
-    try {
-      const jsonMatch = response.content.match(/\{[\s\S]*\}/)
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0])
-        parsedSubtasks = parsed.subtasks || []
-        parsedProfiles = Array.isArray(parsed.agentProfiles) ? parsed.agentProfiles : []
-      }
-    } catch {
-      // If JSON parsing fails, create a single subtask
-      parsedSubtasks = [
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await provider.chatComplete(
         {
-          id: 'task-1',
-          title: 'Execute goal',
-          description: goal,
-          dependencies: [],
-          assignedRole: 'coder',
+          model: leader.model,
+          messages: messages_,
+          temperature: leader.temperature,
         },
-      ]
-    }
+        this.abortController?.signal
+      )
 
-    const planId = uuidv4()
-    const now = Date.now()
+      try {
+        // Parse the plan from LLM response
+        let parsedSubtasks: Array<{
+          id: string
+          title: string
+          description: string
+          dependencies: string[]
+          resourceKeys?: string[]
+          parallelizable?: boolean
+          priority?: number
+          requiredTools?: string[]
+          assignedRole: string
+          assignedAgentProfileId?: string
+        }> = []
+        let parsedProfiles: Array<Partial<DynamicAgentProfile>> = []
 
-    const validRoles = new Set(['researcher', 'coder', 'reviewer', 'tester'])
-    const permittedToolSet = new Set([this.config.leader, ...this.config.workers].flatMap((agent) => agent.tools))
-    const validPreferences = new Set<AgentModelPreference>(['reasoning', 'coding', 'research', 'fast'])
-    const dynamicAgents: DynamicAgentProfile[] = parsedProfiles.slice(0, 4).map((profile, index) => {
-      const id = String(profile.id || `specialist-${index + 1}`).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48) || `specialist-${index + 1}`
-      const name = String(profile.name || `Specialist ${index + 1}`).trim().slice(0, 80) || `Specialist ${index + 1}`
-      const tools = Array.isArray(profile.tools)
-        ? profile.tools.filter((tool): tool is string => typeof tool === 'string' && permittedToolSet.has(tool)).slice(0, 12)
-        : []
-      return {
-        id,
-        name,
-        description: String(profile.description || 'Task-scoped specialist').trim().slice(0, 240),
-        systemPrompt: String(profile.systemPrompt || profile.description || 'Complete the assigned specialist task and report a concise handoff to the team leader.').trim().slice(0, 2000),
-        tools: tools.length ? tools : this.config.leader.tools.filter((tool) => permittedToolSet.has(tool)),
-        modelPreference: validPreferences.has(profile.modelPreference as AgentModelPreference)
-          ? profile.modelPreference as AgentModelPreference
-          : undefined,
+        try {
+          const jsonMatch = response.content.match(/\{[\s\S]*\}/)
+          if (jsonMatch) {
+            const parsed = JSON.parse(jsonMatch[0])
+            if (!Array.isArray(parsed.subtasks)) throw new Error('subtasks must be an array.')
+            parsedSubtasks = parsed.subtasks
+            parsedProfiles = Array.isArray(parsed.agentProfiles) ? parsed.agentProfiles : []
+          }
+        } catch {
+          throw new Error('Return one JSON object containing a subtasks array.')
+        }
+        if (!parsedSubtasks.length || parsedSubtasks.length > maxSubtasks || parsedSubtasks.some(task => !task || typeof task !== 'object')) throw new Error(`Provide 1 to ${maxSubtasks} valid tasks.`)
+        if (parsedSubtasks.some(task => typeof task.id !== 'string' || !task.id.trim() || !Array.isArray(task.dependencies))) throw new Error('Every task needs a nonempty ID and a dependencies array.')
+
+        const planId = uuidv4()
+        const now = Date.now()
+
+        const validRoles = new Set(['researcher', 'coder', 'reviewer', 'tester'])
+        const permittedToolSet = new Set([this.config.leader, ...this.config.workers].flatMap((agent) => agent.tools))
+        const validPreferences = new Set<AgentModelPreference>(['reasoning', 'coding', 'research', 'fast'])
+        const dynamicAgents: DynamicAgentProfile[] = parsedProfiles.slice(0, 4).map((profile, index) => {
+          const id = String(profile.id || `specialist-${index + 1}`).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48) || `specialist-${index + 1}`
+          const name = String(profile.name || `Specialist ${index + 1}`).trim().slice(0, 80) || `Specialist ${index + 1}`
+          const tools = Array.isArray(profile.tools)
+            ? profile.tools.filter((tool): tool is string => typeof tool === 'string' && permittedToolSet.has(tool)).slice(0, 12)
+            : []
+          return {
+            id,
+            name,
+            description: String(profile.description || 'Task-scoped specialist').trim().slice(0, 240),
+            systemPrompt: String(profile.systemPrompt || profile.description || 'Complete the assigned specialist task and report a concise handoff to the team leader.').trim().slice(0, 2000),
+            tools: tools.length ? tools : this.config.leader.tools.filter((tool) => permittedToolSet.has(tool)),
+            modelPreference: validPreferences.has(profile.modelPreference as AgentModelPreference)
+              ? profile.modelPreference as AgentModelPreference
+              : undefined,
+          }
+        })
+        const dynamicProfileIds = new Set(dynamicAgents.map((profile) => profile.id))
+        const dynamicProfileIdBySource = new Map(
+          parsedProfiles.slice(0, 4).map((profile, index) => [
+            String(profile.id || `specialist-${index + 1}`),
+            dynamicAgents[index]?.id,
+          ] as const).filter((entry): entry is readonly [string, string] => Boolean(entry[1]))
+        )
+        const subtasks: SubTask[] = parsedSubtasks.slice(0, maxSubtasks).map((st) => ({
+          id: st.id || `task-${uuidv4().slice(0, 8)}`,
+          planId,
+          title: st.title || 'Untitled task',
+          description: st.description || '',
+          status: 'pending' as TaskStatus,
+          dependencies: Array.isArray(st.dependencies) ? st.dependencies : [],
+          resourceKeys: Array.isArray(st.resourceKeys)
+            ? st.resourceKeys.filter((key): key is string => typeof key === 'string' && key.trim().length > 0).map((key) => key.trim())
+            : undefined,
+          parallelizable: typeof st.parallelizable === 'boolean' ? st.parallelizable : undefined,
+          priority: typeof st.priority === 'number' && Number.isFinite(st.priority) ? Math.max(-100, Math.min(100, Math.trunc(st.priority))) : undefined,
+          requiredTools: Array.isArray(st.requiredTools)
+            ? st.requiredTools.filter((tool): tool is string => typeof tool === 'string' && tool.trim().length > 0).map((tool) => tool.trim())
+            : undefined,
+          assignedRole: validRoles.has(st.assignedRole)
+            ? st.assignedRole as SubTask['assignedRole']
+            : undefined,
+          assignedAgentProfileId: dynamicProfileIds.has(dynamicProfileIdBySource.get(st.assignedAgentProfileId || '') || '')
+            ? dynamicProfileIdBySource.get(st.assignedAgentProfileId || '')
+            : undefined,
+        }))
+
+        const plan: TaskPlan = {
+          id: planId,
+          goal,
+          subtasks,
+          createdAt: now,
+          status: 'in_progress',
+          dynamicAgents,
+        }
+
+        validateTeamPlan(plan.subtasks)
+        return plan
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Invalid team plan.'
+        if (attempt === 1) throw new Error(`Team plan validation failed after correction: ${reason}`)
+        messages_.push({ role: 'user', content: `The plan was rejected before execution: ${reason}. Return a complete corrected plan with unique task IDs, existing dependencies and no cycles. No workers have run.` })
       }
-    })
-    const dynamicProfileIds = new Set(dynamicAgents.map((profile) => profile.id))
-    const dynamicProfileIdBySource = new Map(
-      parsedProfiles.slice(0, 4).map((profile, index) => [
-        String(profile.id || `specialist-${index + 1}`),
-        dynamicAgents[index]?.id,
-      ] as const).filter((entry): entry is readonly [string, string] => Boolean(entry[1]))
-    )
-    const subtasks: SubTask[] = parsedSubtasks.slice(0, maxSubtasks).map((st) => ({
-      id: st.id || `task-${uuidv4().slice(0, 8)}`,
-      planId,
-      title: st.title || 'Untitled task',
-      description: st.description || '',
-      status: 'pending' as TaskStatus,
-      dependencies: Array.isArray(st.dependencies) ? st.dependencies : [],
-      resourceKeys: Array.isArray(st.resourceKeys)
-        ? st.resourceKeys.filter((key): key is string => typeof key === 'string' && key.trim().length > 0).map((key) => key.trim())
-        : undefined,
-      parallelizable: typeof st.parallelizable === 'boolean' ? st.parallelizable : undefined,
-      priority: typeof st.priority === 'number' && Number.isFinite(st.priority) ? Math.max(-100, Math.min(100, Math.trunc(st.priority))) : undefined,
-      requiredTools: Array.isArray(st.requiredTools)
-        ? st.requiredTools.filter((tool): tool is string => typeof tool === 'string' && tool.trim().length > 0).map((tool) => tool.trim())
-        : undefined,
-      assignedRole: validRoles.has(st.assignedRole)
-        ? st.assignedRole as SubTask['assignedRole']
-        : undefined,
-      assignedAgentProfileId: dynamicProfileIds.has(dynamicProfileIdBySource.get(st.assignedAgentProfileId || '') || '')
-        ? dynamicProfileIdBySource.get(st.assignedAgentProfileId || '')
-        : undefined,
-    }))
-
-    // If no subtasks were parsed, create a fallback
-    if (subtasks.length === 0) {
-      subtasks.push({
-        id: 'task-1',
-        planId,
-        title: 'Execute goal',
-        description: goal,
-        status: 'pending',
-        dependencies: [],
-      })
     }
-
-    const plan: TaskPlan = {
-      id: planId,
-      goal,
-      subtasks,
-      createdAt: now,
-      status: 'in_progress',
-      dynamicAgents,
-    }
-
-    return plan
+    throw new Error('Team planning did not complete.')
   }
 
   /**
@@ -1205,10 +1199,7 @@ Provide a concise but comprehensive summary of what was accomplished, any issues
       }
 
       if (batch.length === 0) {
-        // Remaining subtasks have circular or missing dependencies; force them
-        const remaining = subtasks.filter((s) => !visited.has(s.id))
-        batches.push(remaining)
-        break
+        throw new Error('The team plan contains circular or missing dependencies. No dependent workers were started.')
       }
 
       batches.push(batch)

@@ -20,6 +20,7 @@ vi.mock('../../src/main/services/agent-os-scheduler', () => ({ getAgentOsSchedul
 vi.mock('../../src/main/services/activity-log', () => ({ recordActivity: vi.fn() }))
 vi.mock('../../src/main/services/supplier-pricing-service', () => ({ ensureProviderPricing: vi.fn() }))
 vi.mock('../../src/main/services/usage-pricing-service', () => ({ hydrateUsagePricing: vi.fn() }))
+vi.mock('../../src/main/agent-engine/native-session', async importOriginal => ({ ...await importOriginal<object>(), invalidateNativeSessions: vi.fn() }))
 
 afterEach(() => {
   activeRunRegistry.clearConversation('permission-runtime')
@@ -28,6 +29,31 @@ afterEach(() => {
 })
 
 describe('desktop permission change during a real pending authorization', () => {
+  it('stops a delivery even when there is no foreground chat runner', async () => {
+    const cancelConversation = vi.fn(async () => undefined)
+    let conversation: any = { id: 'permission-runtime', permissionLevel: 'workspace', fileAccessGrants: [] }
+    registerConversationHandlers({ complexDelivery: { cancelConversation }, storage: { conversations: {
+      getConversation: async () => conversation, updateConversation: async (_id: string, data: any) => { conversation = { ...conversation, ...data } },
+    } } } as any)
+    activeRunRegistry.set('delivery', conversation.id, { abort: vi.fn() })
+    await harness.handlers.get(IPC.CONVERSATION_UPDATE)!({}, conversation.id, { permissionLevel: 'full-access' })
+    expect(cancelConversation).toHaveBeenCalledWith(conversation.id, expect.stringContaining('权限'))
+  })
+
+  it('waits for delivery shutdown before deleting its source conversation', async () => {
+    let release!: () => void
+    const stopped = new Promise<void>(resolve => { release = resolve })
+    const cancelConversation = vi.fn(() => stopped), deleted = vi.fn(async () => undefined)
+    registerConversationHandlers({ complexDelivery: { cancelConversation }, storage: { conversations: {
+      getConversation: async () => ({ id: 'permission-runtime' }), deleteConversation: deleted,
+    } } } as any)
+    const deleting = harness.handlers.get(IPC.CONVERSATION_DELETE)!({ sender: {} }, 'permission-runtime')
+    expect(cancelConversation).toHaveBeenCalledOnce()
+    expect(deleted).not.toHaveBeenCalled()
+    release()
+    await deleting
+    expect(deleted).toHaveBeenCalledWith('permission-runtime')
+  })
   it.each(['eva', 'pi', 'deepseek-harness'] as const)('%s cancels old authorization and the next request uses full access', async (engine) => {
     vi.useFakeTimers()
     harness.events.length = 0

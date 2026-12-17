@@ -23,6 +23,7 @@ import { LongTermMemoryStore } from './long-term-memory-store'
 import { MemoryAgentQueueStore } from './memory-agent-queue-store'
 import { SkillStore } from './skill-store'
 import { PurposeStore } from './purpose-store'
+import { ComplexDeliveryStore } from './complex-delivery-store'
 import type { LongTermMemoryEvidence } from '../../shared/types/long-term-memory'
 
 export class StorageManager {
@@ -48,6 +49,7 @@ export class StorageManager {
   memoryAgentQueue: MemoryAgentQueueStore
   skills: SkillStore
   purposes: PurposeStore
+  complexDeliveries: ComplexDeliveryStore
 
   private userDataPath: string
 
@@ -77,6 +79,7 @@ export class StorageManager {
     this.memoryAgentQueue = new MemoryAgentQueueStore(this.userDataPath)
     this.skills = new SkillStore()
     this.purposes = new PurposeStore()
+    this.complexDeliveries = new ComplexDeliveryStore(this.userDataPath)
   }
 
   async initialize(): Promise<void> {

@@ -16,6 +16,7 @@ export interface ToolApprovalRequest {
     arguments: Record<string, unknown>
   }
   workspacePath: string
+  browserClick?: boolean
   fileAccess?: { path: string; operation: 'read' | 'write'; directory: boolean }
 }
 
@@ -164,6 +165,8 @@ export class ToolDispatcher {
         signal: request.signal,
         toolCall: { id: request.id, name: request.name, arguments: args },
         workspacePath: context.workspacePath,
+        browserClick: Boolean(context.harnessBrowserAccess && request.name === 'browser_control'
+          && request.arguments.action === 'interact' && ['click', 'ax_click', 'press_key', 'select'].includes(String(request.arguments.interaction))),
       }
       const target = args.path
       let scopedApproval = false

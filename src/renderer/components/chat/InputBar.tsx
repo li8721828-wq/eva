@@ -3,6 +3,7 @@ import { useChatStore } from '@/stores/use-chat-store'
 import { useAppStore } from '@/stores/use-app-store'
 import { useTaskStore } from '@/stores/use-task-store'
 import { useSymposiumStore } from '@/stores/use-symposium-store'
+import { useWorkspaceStore } from '@/stores/use-workspace-store'
 import { cn } from '@/lib/utils'
 import { shouldUseExpertTeam } from '@/lib/team-routing'
 import { isMaterialSimulationRequest } from '@/lib/requirement-intent'
@@ -10,13 +11,15 @@ import { Button } from '@/components/ui/Button'
 import { Select } from '@/components/ui/Select'
 import { AskUserCard } from './AskUserCard'
 import { ToolApprovalCard } from './ToolApprovalCard'
+import { HarnessBrowserPermission } from './HarnessBrowserPermission'
 import { ReferenceImagePreview } from './ReferenceImagePreview'
 import { Bot, Brain, ClipboardList, FileText, FolderKey, FolderLock, FolderOpen, HardDrive, Quote, Send, Sparkles, Square, X } from 'lucide-react'
 import { uiCopy } from '@/lib/ui-copy'
 import type { ConversationPermissionLevel } from '../../../shared/types'
 import type { ProviderConfigEntry } from '../../../shared/types/provider'
 import { useShallow } from 'zustand/react/shallow'
-import { activeSlashCommand, buildSlashPopoverItems, type ChatSlashCommand, type SlashPopoverItem } from '@/lib/chat-commands'
+import { activeSlashCommand, buildSlashPopoverItems, deliveryCommandCopy, parseDeliveryCommand, type ChatSlashCommand, type SlashPopoverItem } from '@/lib/chat-commands'
+import { useDeliveryCommand } from '@/hooks/use-delivery-command'
 import { useChatAttachments } from '@/hooks/use-chat-attachments'
 import { pushToast } from '@/stores/use-toast-store'
 import { shellCopy } from '@/lib/shell-copy'
@@ -99,6 +102,11 @@ export function InputBar({ className }: InputBarProps) {
     currentConversationId && state.requirementProgressByConversation[currentConversationId]
   ))
   const currentConversation = conversations.find((conversation) => conversation.id === currentConversationId)
+  const activeWorkspaceId = useWorkspaceStore(state => state.activeWorkspaceId)
+  const delivery = useDeliveryCommand()
+  const deliveryLabels = deliveryCommandCopy[language]
+  const allowDelivery = Boolean((currentConversation?.workspaceId || currentConversation?.workspacePath || activeWorkspaceId)
+    && !currentConversation?.channel && !currentConversation?.parentConversationId && !currentConversation?.symposium && !currentConversation?.requirementImplementation)
   const isSymposiumConversation = Boolean(currentConversation?.symposium)
   const symposiumMentionOptions = currentConversation?.symposium?.participants || []
   const permissionLevel: ConversationPermissionLevel = currentConversation?.permissionLevel || (currentConversation?.accessScope === 'full' ? 'full-access' : 'workspace')
@@ -148,13 +156,13 @@ export function InputBar({ className }: InputBarProps) {
   }, [inputText, isSymposiumConversation])
 
   const popoverItems = useMemo<SlashPopoverItem[]>(
-    () => (slashCommand === null ? [] : buildSlashPopoverItems(slashCommand, skillChoices)),
-    [skillChoices, slashCommand],
+    () => (slashCommand === null ? [] : buildSlashPopoverItems(slashCommand, skillChoices, { allowDelivery })),
+    [skillChoices, slashCommand, allowDelivery],
   )
   const firstSkillPopoverIndex = popoverItems.findIndex((item) => item.kind === 'skill')
 
   const selectedSlashCommand = useMemo(() => {
-    const match = inputText.match(/^\/(?:requirement(?:-modeling)?|spec|dsl|coding)(?=\s|$)/i)
+    const match = inputText.match(/^\/(?:delivery|requirement(?:-modeling)?|spec|dsl|coding)(?=\s|$)/i)
     return match?.[0] || null
   }, [inputText])
 
@@ -249,7 +257,8 @@ export function InputBar({ className }: InputBarProps) {
   }, [activeProviderId, activeModel, settingsOpen])
 
   const handleSend = useCallback(async () => {
-    if ((!inputText.trim() && referenceImages.length === 0 && documentAttachments.length === 0) || isStreaming || isTaskRunning || isSymposiumRunning || isRequirementSubmitting) return
+    if ((!inputText.trim() && referenceImages.length === 0 && documentAttachments.length === 0) || delivery.submitting || isStreaming || isTaskRunning || isSymposiumRunning || isRequirementSubmitting) return
+    if (parseDeliveryCommand(inputText)) { await delivery.send(inputText); return }
     if (currentConversation?.symposium) {
       if (referenceImages.length > 0) {
         setError('Reference images are not supported inside Agent Symposium yet.')
@@ -467,7 +476,7 @@ export function InputBar({ className }: InputBarProps) {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
     }
-  }, [addMessage, createConversation, currentConversation, currentConversationId, documentAttachments, finishRequirementProgress, inputText, isRequirementSubmitting, isStreaming, isSymposiumRunning, isTaskRunning, referenceImages.length, sendMessage, setAttachedSkill, setDocumentAttachments, setError, setInputText, setQuotedMessage, setReferenceImages, startExpertTask, startRequirementProgress, workMode])
+  }, [delivery.send, delivery.submitting, addMessage, createConversation, currentConversation, currentConversationId, documentAttachments, finishRequirementProgress, inputText, isRequirementSubmitting, isStreaming, isSymposiumRunning, isTaskRunning, referenceImages.length, sendMessage, setAttachedSkill, setDocumentAttachments, setError, setInputText, setQuotedMessage, setReferenceImages, startExpertTask, startRequirementProgress, workMode])
 
   const insertSymposiumMention = useCallback((participant: typeof symposiumMentionOptions[number]) => {
     if (!symposiumMention) return
@@ -711,6 +720,12 @@ export function InputBar({ className }: InputBarProps) {
               </span>
             </div>
           )}
+          {selectedSlashCommand?.toLowerCase() === '/delivery' && <div className="flex items-center gap-2 border-b border-[var(--ui-border-strong)] px-4 py-2 text-xs text-[var(--text-secondary)]" data-delivery-command>
+            <ClipboardList className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+            <span className="min-w-0 flex-1"><strong className="font-medium text-[var(--accent)]">{deliveryLabels.title}</strong> · {delivery.submitting ? deliveryLabels.busy : deliveryLabels.hint}</span>
+            <button type="button" aria-label={deliveryLabels.cancel} title={deliveryLabels.cancel} disabled={delivery.submitting}
+              onClick={() => { setInputText(inputText.slice(selectedSlashCommand.length).replace(/^\s/, '')); textareaRef.current?.focus() }}><X className="h-3.5 w-3.5" /></button>
+          </div>}
             <div className="flex min-h-16 items-end gap-3 rounded-t-[7px] bg-white px-4 py-3">
             <div className="relative min-h-[32px] flex-1">
               {selectedSlashCommand && (
@@ -761,8 +776,8 @@ export function InputBar({ className }: InputBarProps) {
                     : 'bg-zinc-100 text-zinc-400'
                 )}
                 onClick={handleSend}
-                 disabled={isSymposiumRunning || isRequirementSubmitting || (!inputText.trim() && referenceImages.length === 0 && documentAttachments.length === 0)}
-                title={isRequirementSubmitting ? '需求工程正在执行' : currentConversation?.symposium ? 'Send to all discussion participants' : 'Send'}
+                 disabled={delivery.submitting || isSymposiumRunning || isRequirementSubmitting || (!inputText.trim() && referenceImages.length === 0 && documentAttachments.length === 0)}
+                title={delivery.submitting ? deliveryLabels.busy : isRequirementSubmitting ? '需求工程正在执行' : currentConversation?.symposium ? 'Send to all discussion participants' : 'Send'}
                 aria-label={isRequirementSubmitting ? '需求工程正在执行' : currentConversation?.symposium ? 'Send to all discussion participants' : 'Send message'}
               >
                 <Send className="h-4 w-4" />
@@ -788,6 +803,7 @@ export function InputBar({ className }: InputBarProps) {
                   )}
                   <button
                     type="button"
+                    data-slash-command={item.kind === 'command' ? item.name : undefined}
                     data-active={index === activeCommandIndex ? 'true' : undefined}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => (item.kind === 'skill' ? attachSkill(item.name, item.description) : insertSlashCommand(item.name as ChatSlashCommand))}
@@ -799,7 +815,10 @@ export function InputBar({ className }: InputBarProps) {
                     <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-violet-100 text-violet-700">
                       {item.kind === 'skill' ? <Sparkles className="h-3.5 w-3.5" /> : <ClipboardList className="h-3.5 w-3.5" />}
                     </span>
-                    <span className="min-w-0 flex-1"><span className="block font-mono text-sm font-medium">{item.label}</span><span className="block truncate text-xs text-zinc-500">{item.description}</span></span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium"><span data-command-token className="font-mono">/{item.name}</span><span data-command-caption>{item.label.slice(item.name.length + 1)}</span></span>
+                      <span data-command-description className="block truncate text-xs text-zinc-500">{item.description}</span>
+                    </span>
                     <span className="shrink-0 text-xs text-zinc-400">Enter</span>
                   </button>
                 </React.Fragment>
@@ -915,6 +934,8 @@ export function InputBar({ className }: InputBarProps) {
               />}
             </div>
             <div className="flex shrink-0 items-center gap-2">
+              {currentConversation && !isSymposiumConversation && <HarnessBrowserPermission
+                key={currentConversation.id} conversationId={currentConversation.id} access={currentConversation.harnessBrowserAccess} />}
               {!isSymposiumConversation && (
                 <Select
                   value={permissionLevel}

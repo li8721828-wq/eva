@@ -1,3 +1,6 @@
+import { desktopBrowserUrl, type DesktopBrowserAction, type DesktopBrowserBounds } from '../../shared/desktop-browser'
+import { desktopBrowserAction, desktopBrowserOrigin, showDesktopBrowser } from '../services/desktop-browser-view'
+import { closeHarnessBrowserSessions, openDesktopBrowser } from '../tools/browser-control-tools'
 import type { HistoryWindow, ConversationHistory } from '../../shared/types/conversation'
 import type { ExecutionEngineConfig } from '../../shared/types/execution-engine'
 import { toolTargetPath } from '../../shared/tool-semantics'
@@ -5,6 +8,7 @@ import fs from 'fs'
 import path from 'path'
 import { BrowserWindow, type WebContents } from 'electron'
 import { createDesktopChatStarter, type DesktopChatPayload, type DesktopChatStarter } from '../services/desktop-chat-starter'
+import { complexDeliveryScope } from '../services/complex-delivery-workflow'
 import { trustedIpcMain as ipcMain } from './trusted-ipc'
 import { IPC } from '../../shared/ipc-channels'
 import type { Conversation, ChatDocumentAttachment, ChatImageAttachment, ChatMessage, ChatMessageReference, ChatUsage, ToolCall, ChatStreamEvent, ExecutionTimelineEntry, ProgressUpdate, ProgressUpdateKind } from '../../shared/types/conversation'
@@ -54,6 +58,7 @@ import type { MemoryAgentService } from '../services/memory-agent-service'
 import { toPublicExecutionNote } from './public-execution-trace'
 
 export interface ChatServices {
+  complexDelivery?: import('../services/complex-delivery-workflow').ComplexDeliveryWorkflowService
   storage: StorageManager
   toolRegistry: ToolRegistry
   providerRegistry: ProviderRegistry
@@ -600,6 +605,8 @@ function toChatStreamEvent(event: AgentEvent): ChatStreamEvent {
       return { type: 'text_delta', content: event.content }
     case 'text_reset':
       return { type: 'text_reset', discardProvisionalText: event.discardProvisionalText, reason: event.reason }
+    case 'request_status':
+      return { type: 'request_status', requestStatus: event.requestStatus }
     case 'thinking':
       return { type: 'thinking', content: event.content }
     case 'reasoning':
@@ -654,7 +661,9 @@ export function conversationWorkspacePath(conversation: Conversation, fallback =
 export function registerConversationHandlers(services?: ChatServices): DesktopChatStarter {
   registerBackgroundGoalController(controlBackgroundGoal)
   const conversationLifecycle = new ConversationLifecycleService(services?.storage || getStorage(), (id) => {
+    void services?.complexDelivery?.cancelConversation(id, '会话权限已更改，流程已停止。').catch(error => console.error('Failed to stop delivery after permission change:', error))
     clearSessionApprovals(id)
+    closeHarnessBrowserSessions(id)
     const token = activeChatRunTokens.get(id)
     const running = Boolean(token || activeRunRegistry.list(id).length)
     if (!running) return
@@ -674,6 +683,19 @@ export function registerConversationHandlers(services?: ChatServices): DesktopCh
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed()) window.webContents.send(IPC.CHAT_STREAM, { conversationId: id, type: 'permissions_changed' } satisfies ChatStreamEvent)
     }
+  })
+  ipcMain.handle(IPC.DESKTOP_BROWSER_OPEN, async (event, conversationId: string, address: string) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    if (!parent || parent.webContents !== event.sender || !(await getStorage().conversations.getConversation(conversationId))) return
+    await openDesktopBrowser(parent, conversationId, desktopBrowserUrl(address))
+  })
+  ipcMain.handle(IPC.DESKTOP_BROWSER_BOUNDS, (event, conversationId: string | null, bounds: DesktopBrowserBounds | null) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    if (parent?.webContents === event.sender) showDesktopBrowser(parent, conversationId, bounds)
+  })
+  ipcMain.handle(IPC.DESKTOP_BROWSER_ACTION, (event, conversationId: string, action: DesktopBrowserAction) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    if (parent?.webContents === event.sender) desktopBrowserAction(parent, conversationId, action)
   })
   const symposiumExecution = services ? new SymposiumExecutionService(services) : undefined
   // ─── Conversation CRUD ──────────────────────────────────────────────────────
@@ -703,6 +725,8 @@ export function registerConversationHandlers(services?: ChatServices): DesktopCh
   )
 
   ipcMain.handle(IPC.CONVERSATION_DELETE, async (event, id: string): Promise<void> => {
+    await services?.complexDelivery?.cancelConversation(id, '来源会话已删除，流程已停止。')
+    closeHarnessBrowserSessions(id)
     clearSessionApprovals(id)
     const conversation = await conversationLifecycle.delete(id)
     void recordActivity({
@@ -829,6 +853,10 @@ export function registerConversationHandlers(services?: ChatServices): DesktopCh
           send({ type: 'done', content: '' })
           return
         }
+        const localDesktop = !conversation.channel && !conversation.symposium
+        const browserAccess = localDesktop
+          ? conversation.harnessBrowserAccess ?? (conversation.harnessBrowserAccess === undefined && desktopBrowserOrigin(win, conversationId) ? {} : undefined)
+          : undefined
         const memory = await getStorage().longTermMemory.buildContext('default', {
           workspaceId: conversation.workspaceId,
           workspacePath: conversation.workspacePath || getStorage().config.get('workspacePath'),
@@ -1220,10 +1248,18 @@ export function registerConversationHandlers(services?: ChatServices): DesktopCh
               return specService.instantiateTemplate(templateId, parameters)
             }
           : undefined
+        const deliveryAvailable = localDesktop && services.toolRegistry.has('complex_delivery')
+          && (effectiveAgentConfig.isBuiltIn || effectiveAgentConfig.tools.includes('complex_delivery'))
+          && Boolean(await complexDeliveryScope(services.storage, conversationId).catch(() => null))
+        const deliveryTools = effectiveAgentConfig.tools.filter(tool => tool !== 'complex_delivery')
+        if (deliveryAvailable) deliveryTools.push('complex_delivery')
         runner = new AgentRunner({
           executionEngine,
           conversationId,
-          agentConfig: effectiveAgentConfig,
+          harnessBrowserAccess: browserAccess ?? undefined,
+          browserWindow: localDesktop ? win : undefined,
+          agentConfig: { ...effectiveAgentConfig, tools: deliveryTools },
+          complexDeliveryMessageId: deliveryAvailable ? userMessageId : undefined,
           provider,
           toolRegistry: services.toolRegistry,
           contextManager: new ContextManager({ durableMemory, environmentRules: getStorage().config.get('environmentRules') }),

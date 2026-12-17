@@ -30,7 +30,7 @@ export function resolveExecutionAutomation(stored?: Partial<AutomationConfig>): 
 
 export function createLocalExecutionPolicy(
   stored: Partial<AutomationConfig> | undefined,
-  context: Omit<ApprovalFactoryContext, 'config'> & {
+  context: Omit<ApprovalFactoryContext, 'config' | 'allowBrowserActionsWithoutApproval'> & {
     /** Trusted local conversation snapshot; network callers do not supply this. */
     conversation?: Pick<Conversation, 'permissionLevel' | 'accessScope'>
   },
@@ -48,6 +48,7 @@ export function createLocalExecutionPolicy(
     requestToolApproval: createLocalToolApproval({
       ...approvalContext,
       allowFileAccessRequests: Boolean(conversation && approvalContext.window),
+      allowBrowserActionsWithoutApproval: Boolean(fullAccess && approvalContext.window),
       config: automation.toolApproval,
     }),
   }
@@ -64,6 +65,7 @@ export function executionApproval(policy: ExecutionPolicy): ExecutionPolicy['req
     }
     if (policy.requestToolApproval) return policy.requestToolApproval(request)
     if (request.fileAccess) return { approved: false, message: 'No file access approval channel is available for this run.' }
+    if (request.browserClick) return { approved: false, message: 'No owning desktop approval channel is available for this browser action.' }
     return requiresApproval(request.toolCall.name, automation.toolApproval.policy) === null
       ? { approved: true }
       : { approved: false, message: 'No approval channel is available for this run; the tool call was denied.' }

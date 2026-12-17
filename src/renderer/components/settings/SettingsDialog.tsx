@@ -677,16 +677,16 @@ export function SettingsDialog() {
     </label>
   )
   const budgetCopy = {
-    zh: { label: '输出预算', auto: '自动', upstream: '上游', unknown: '未提供', request: '请求上限' },
-    en: { label: 'Output budget', auto: 'Auto', upstream: 'Provider', unknown: 'Unspecified', request: 'Request limit' },
-    ja: { label: '出力予算', auto: '自動', upstream: 'プロバイダー', unknown: '未提供', request: 'リクエスト上限' },
+    zh: { label: '输出预算', auto: '自动', serviceDefault: '由模型服务决定', upstream: '上游', unknown: '未提供', request: '请求上限' },
+    en: { label: 'Output budget', auto: 'Auto', serviceDefault: 'Provider default', upstream: 'Provider', unknown: 'Unspecified', request: 'Request limit' },
+    ja: { label: '出力予算', auto: '自動', serviceDefault: 'プロバイダー既定', upstream: 'プロバイダー', unknown: '未提供', request: 'リクエスト上限' },
   }[language]
   const renderOutputBudget = (model: ProviderModelOption) => {
     const profile = model.capabilities ?? inferModelCapabilities(providerType, model.id)
     const reasoning = Boolean(reasoningCapabilityForModel(providerType, model.id, [model]))
     const budget = profile.outputTokenBudget
     const upstream = isOutputTokenLimit(profile.maxOutputTokens) ? profile.maxOutputTokens.toLocaleString(language) : budgetCopy.unknown
-    const request = budgetEngine ? resolveModelOutputBudget(profile, budgetEngine, reasoning).toLocaleString(language) : undefined
+    const request = budgetEngine ? resolveModelOutputBudget(profile, budgetEngine, reasoning)?.toLocaleString(language) ?? budgetCopy.serviceDefault : undefined
     return (
       <label className="settings-dialog__model-budget">
         <span>{budgetCopy.label}</span>

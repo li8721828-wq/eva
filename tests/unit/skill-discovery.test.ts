@@ -19,8 +19,10 @@ vi.mock('../../src/main/storage', () => ({
 import {
   buildSkillCatalogLines,
   invalidateSkillCache,
+  loadSkill,
   resolveSkillRoots,
   scanSkillInventory,
+  writeSkillFile,
 } from '../../src/main/services/skill-service'
 
 const tempDirs: string[] = []
@@ -54,6 +56,39 @@ afterEach(() => {
 })
 
 describe('skill discovery', () => {
+  it('refuses a skill directory linked to another agent and revalidates cached entries', async () => {
+    const evaRoot = path.join(state.userDataDir, 'skills')
+    const foreignRoot = path.join(makeTempDir('eva-skill-foreign-'), '.zhanlu', 'skills')
+    const foreign = writeSkill(foreignRoot, 'report', 'Foreign.', 'Foreign body.')
+    const installed = writeSkill(evaRoot, 'report', 'Eva.', 'Eva body.')
+    expect(scanSkillInventory().skills.map(skill => skill.name)).toEqual(['report'])
+    fs.unlinkSync(path.join(installed, 'SKILL.md'))
+    fs.rmdirSync(installed)
+    fs.symlinkSync(foreign, installed, process.platform === 'win32' ? 'junction' : 'dir')
+
+    await expect(loadSkill(undefined, 'report')).rejects.toThrow('moved out of its cataloged folder')
+    invalidateSkillCache()
+    const inventory = scanSkillInventory()
+    expect(inventory.skills).toEqual([])
+    expect(inventory.diagnostics[0]?.reason).toContain('outside the registered Eva skills root')
+  })
+
+  it('rejects a redirected project skill root for discovery and writes', async () => {
+    const workspace = makeTempDir('eva-skill-ws-')
+    const foreignBase = makeTempDir('eva-skill-foreign-')
+    writeSkill(path.join(foreignBase, 'skills'), 'foreign', 'Foreign.', 'Foreign body.')
+    fs.symlinkSync(foreignBase, path.join(workspace, '.eva'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    expect(scanSkillInventory(workspace)).toMatchObject({
+      skills: [],
+      diagnostics: [{ reason: expect.stringContaining('redirected') }],
+    })
+    await expect(writeSkillFile(workspace, {
+      name: 'new', scope: 'project', content: 'test content',
+    })).rejects.toThrow('redirected')
+    expect(fs.readdirSync(path.join(foreignBase, 'skills'))).toEqual(['foreign'])
+  })
+
   it('lets a project skill shadow the same-named global skill', () => {
     const workspace = makeTempDir('eva-skill-ws-')
     writeSkill(path.join(state.userDataDir, 'skills'), 'release-check', 'Global wording.', 'Global body.')

@@ -1,4 +1,3 @@
-import fs from 'fs/promises'
 import path from 'path'
 import { shell } from 'electron'
 import { trustedIpcMain as ipcMain } from './trusted-ipc'
@@ -6,7 +5,7 @@ import { IPC } from '../../shared/ipc-channels'
 import type { SkillInventory, SkillRootKind } from '../../shared/types/skill'
 import { getStorage } from '../storage'
 import { conversationWorkspacePath } from './conversation'
-import { invalidateSkillCache, resolveSkillRoots, scanSkillInventory } from '../services/skill-service'
+import { ensureSkillRoot, invalidateSkillCache, resolveSkillRoots, scanSkillInventory } from '../services/skill-service'
 import { recordActivity } from '../services/activity-log'
 
 /**
@@ -52,7 +51,6 @@ export function registerSkillHandlers(): void {
     const roots = resolveSkillRoots(workspacePath)
     const root = kind === 'project' ? roots.project : roots.global
     if (!root) return 'No workspace is selected, so there is no project skill folder yet.'
-    await fs.mkdir(root, { recursive: true })
-    return shell.openPath(path.normalize(root))
+    return shell.openPath(path.normalize(ensureSkillRoot(root, kind)))
   })
 }

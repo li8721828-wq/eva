@@ -1,3 +1,4 @@
+import { parseHarnessBrowserAccess } from '../../shared/browser-access'
 import type { HistoryWindow, ConversationHistory } from '../../shared/types/conversation'
 import type { ChatMessage, Conversation } from '../../shared/types/conversation'
 import type { StorageManager } from '../storage'
@@ -19,7 +20,7 @@ export type CreateConversationInput = {
 }
 
 export type UpdateConversationInput = Partial<Pick<Conversation,
-  'title' | 'titleSource' | 'agentId' | 'archived' | 'permissionLevel' | 'fileAccessGrants' | 'multiDimensionalIndexEnabled' | 'symposium' | 'executionStatusAcknowledgedAt'
+  'title' | 'titleSource' | 'agentId' | 'archived' | 'permissionLevel' | 'fileAccessGrants' | 'harnessBrowserAccess' | 'multiDimensionalIndexEnabled' | 'symposium' | 'executionStatusAcknowledgedAt'
 >>
 
 /** Storage-backed conversation operations that have no renderer or Agent-runner dependency. */
@@ -81,6 +82,7 @@ export class ConversationLifecycleService {
   async update(id: string, data: UpdateConversationInput): Promise<Conversation | null> {
     if (Object.prototype.hasOwnProperty.call(data, 'purposeId')) throw new Error('Link conversations through the project purpose operation.')
     if (Object.prototype.hasOwnProperty.call(data, 'requirementImplementation')) throw new Error('Implementation task ownership is managed by the host.')
+    if (data.harnessBrowserAccess !== undefined) data = { ...data, harnessBrowserAccess: parseHarnessBrowserAccess(data.harnessBrowserAccess) }
     const conversation = await this.storage.conversations.getConversation(id)
     await this.storage.conversations.updateConversation(id, {
       ...data,

@@ -173,7 +173,8 @@ export async function collectModel(chunks, onChunk) {
   }
   if (finishReason === 'error')
     throw new Error('Model transport reported an error')
-  const toolCalls = [...calls.entries()]
+  // A truncated generation cannot authorize actions, even if one call looks complete.
+  const toolCalls = (finishReason === 'length' ? [] : [...calls.entries()])
     .sort(([left], [right]) => left - right)
     .map(([, call]) => {
       if (!call.id || !call.name) throw new Error('Incomplete native tool call')

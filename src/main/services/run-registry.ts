@@ -15,6 +15,7 @@ export type ActiveRunKind =
   | 'scheduler-interactive'
   | 'scheduler-task'
   | 'requirement'
+  | 'delivery'
 
 export type ActiveRunStatus = 'queued' | 'running' | 'paused' | 'cancelling' | 'completed' | 'failed' | 'cancelled'
 

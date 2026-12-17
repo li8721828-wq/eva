@@ -28,7 +28,8 @@ interface AppState {
   artifactWorkspaceId: string | null
   rightPanelVisible: boolean
   workspaceExpanded: boolean
-  rightPanelTab: 'tasks' | 'purposes' | 'files' | 'requirements' | 'project-knowledge' | 'editor'
+  deliveryNavigation: { conversationId: string; runId?: string; revision: number } | null
+  rightPanelTab: 'tasks' | 'workflow' | 'purposes' | 'files' | 'requirements' | 'project-knowledge' | 'editor'
   terminalVisible: boolean
   terminalHeight: number
   terminalWidth: number
@@ -56,6 +57,7 @@ interface AppState {
   setRightPanelVisible: (visible: boolean) => void
   setRightPanelTab: (tab: AppState['rightPanelTab']) => void
   setWorkspaceExpanded: (expanded: boolean) => void
+  openDeliveryWorkflow: (conversationId: string, runId?: string) => void
   openPurposeWorkspace: () => void
   toggleTerminal: () => void
   setTerminalVisible: (visible: boolean) => void
@@ -90,6 +92,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   rightPanelVisible: typeof window === 'undefined' || !workspaceLayout(window.innerWidth || 1440, false, 304, 360, false).overlay,
   rightPanelTab: 'tasks',
   workspaceExpanded: false,
+  deliveryNavigation: null,
   terminalVisible: false,
   terminalHeight: 560,
   terminalWidth: 560,
@@ -138,6 +141,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   setRightPanelVisible: (visible) => set({ rightPanelVisible: visible, ...(!visible ? { workspaceExpanded: false } : {}) }),
   setRightPanelTab: (tab) => set({ rightPanelTab: tab }),
   setWorkspaceExpanded: (workspaceExpanded) => set({ workspaceExpanded }),
+  openDeliveryWorkflow: (conversationId, runId) => set(state => ({ currentView: 'chat', settingsOpen: false,
+    rightPanelVisible: true, terminalVisible: false, rightPanelTab: 'workflow',
+    deliveryNavigation: { conversationId, runId, revision: (state.deliveryNavigation?.revision ?? 0) + 1 } })),
   openPurposeWorkspace: () => set({ currentView: 'chat', settingsOpen: false, rightPanelVisible: true, terminalVisible: false, rightPanelTab: 'purposes', workspaceExpanded: true }),
   setTerminalVisible: (visible) => {
     window.eva.config.set('terminalVisible', visible).catch(console.error)

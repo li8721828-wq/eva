@@ -13,6 +13,7 @@ import { inferModelCapabilities, isOutputTokenLimit } from '../../shared/model-c
 import type { LLMProvider, ProviderCreateOptions } from './base-provider'
 import { toOpenAITools, toOpenAIMessages } from './base-provider'
 import { withRetry, classifyError } from './errors'
+import { ProviderRequest, requestStream, MODEL_COMPLETE_TIMEOUT_MS } from './request-lifecycle'
 import { getProtocolAdapter } from './protocol-adapters'
 
 const LEGACY_TOOL_NAME_ALIASES: Record<string, string> = {
@@ -238,6 +239,7 @@ export class OpenAIProvider implements LLMProvider {
     this.models = options.models || []
 
     this.client = new OpenAI({
+      maxRetries: 0, timeout: MODEL_COMPLETE_TIMEOUT_MS,
       apiKey: options.apiKey,
       baseURL: options.baseUrl,
       // Use Chromium's network stack so model requests follow the same system
@@ -278,8 +280,8 @@ export class OpenAIProvider implements LLMProvider {
 
   private generationFields(params: ChatParams): Record<string, unknown> {
     return reasoningCapabilityForModel(this.type, params.model, this.models)?.mode === 'openai-effort'
-      ? { max_completion_tokens: params.maxTokens }
-      : { temperature: params.temperature, max_tokens: params.maxTokens }
+      ? { ...(isOutputTokenLimit(params.maxTokens) ? { max_completion_tokens: params.maxTokens } : {}) }
+      : { temperature: params.temperature, ...(isOutputTokenLimit(params.maxTokens) ? { max_tokens: params.maxTokens } : {}) }
   }
 
   private mapUsage(usage?: {
@@ -330,6 +332,11 @@ export class OpenAIProvider implements LLMProvider {
   }
 
   async *chat(params: ChatParams, signal?: AbortSignal): AsyncIterable<ChatChunk> {
+    yield* requestStream(this.id, params, signal, request => this.chatStream(params, request))
+  }
+
+  private async *chatStream(params: ChatParams, request: ProviderRequest): AsyncIterable<ChatChunk> {
+    const signal = request.signal
     params = { ...params, reasoning: params.reasoning ?? reasoningRequest(this.getReasoningSelection(params.model)) }
     const protocolAdapter = getProtocolAdapter(this.type, params.model)
     const toolCallsAccumulator: Map<
@@ -358,7 +365,7 @@ export class OpenAIProvider implements LLMProvider {
     let includeThinking = requestedThinking && (this.type !== 'custom' || this.customStreamCapabilities.thinking)
     let stream
     try {
-      stream = await withRetry(() => createStream(includeUsage, includeThinking), this.id)
+      stream = await request.retry(() => createStream(includeUsage, includeThinking), params)
     } catch (error) {
       if (!this.canDowngradeCustomRequest(error)) throw error
       const rejectedExtension = this.rejectedCustomExtension(error)
@@ -366,12 +373,12 @@ export class OpenAIProvider implements LLMProvider {
       if (includeThinking && rejectedExtension === 'thinking') {
         this.customStreamCapabilities.thinking = false
         includeThinking = false
-        stream = await withRetry(() => createStream(includeUsage, false), this.id)
+        stream = await request.retry(() => createStream(includeUsage, false), params)
       } else if (includeUsage) {
         this.customStreamCapabilities.usage = false
         includeUsage = false
         try {
-          stream = await withRetry(() => createStream(false, includeThinking), this.id)
+          stream = await request.retry(() => createStream(false, includeThinking), params)
         } catch (retryError) {
           error = retryError
         }
@@ -379,14 +386,15 @@ export class OpenAIProvider implements LLMProvider {
       if (!stream && includeThinking && !params.reasoning?.effort && this.canDowngradeCustomRequest(error)) {
         this.customStreamCapabilities.thinking = false
         includeThinking = false
-        stream = await withRetry(() => createStream(false, false), this.id)
+        stream = await request.retry(() => createStream(false, false), params)
       }
       if (!stream) throw error
     }
 
     let textContent = ''
     let emittedStructuredToolCalls = false
-    for await (const chunk of stream) {
+    for await (const chunk of request.read(stream, chunk => Boolean(chunk.usage || chunk.choices.some(choice =>
+      choice.finish_reason || choice.delta?.content || choice.delta?.tool_calls?.length || (choice.delta as { reasoning_content?: string; reasoning?: string })?.reasoning_content || (choice.delta as { reasoning?: string })?.reasoning)))) {
       const usage = this.mapUsage(chunk.usage)
       const choice = chunk.choices[0]
       if (!choice) {
@@ -511,6 +519,18 @@ export class OpenAIProvider implements LLMProvider {
   async chatComplete(
     params: ChatParams,
     signal?: AbortSignal
+  ) {
+    const request = new ProviderRequest(this.id, signal, false)
+    try {
+      return await this.completeRequest(params, request)
+    } finally {
+      request.dispose()
+    }
+  }
+
+  private async completeRequest(
+    params: ChatParams,
+    request: ProviderRequest
   ): Promise<{
     content: string
     toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>
@@ -518,7 +538,7 @@ export class OpenAIProvider implements LLMProvider {
     usage?: ChatChunk['usage']
   }> {
     params = { ...params, reasoning: params.reasoning ?? reasoningRequest(this.getReasoningSelection(params.model)) }
-    const response = await withRetry(
+    const response = await request.retry(
       () =>
         this.client.chat.completions.create(
           {
@@ -529,9 +549,9 @@ export class OpenAIProvider implements LLMProvider {
             ...this.reasoningFields(params, Boolean(params.reasoning?.enabled)),
             ...this.generationFields(params),
           },
-          { signal }
+          { signal: request.signal }
         ),
-      this.id
+      params
     )
 
     const choice = response.choices[0]

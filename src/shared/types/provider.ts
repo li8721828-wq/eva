@@ -125,6 +125,8 @@ export interface ModelInfo {
 }
 
 export interface ChatParams {
+  /** The native engine owns model-request recovery; adapters must not retry again. */
+  retryOwner?: 'engine'
   /** Native backends skip Eva's legacy text-to-tool repair. */
   nativeToolCallsOnly?: boolean
   model: string
@@ -161,6 +163,8 @@ export interface ChatMessageInput {
 }
 
 export interface ChatChunk {
+  /** Host request lifecycle only; never model text or transcript content. */
+  requestStatus?: ProviderRequestStatus
   content: string
   /** Provider-supplied reasoning, never synthesized by Eva. */
   reasoningContent?: string
@@ -190,6 +194,15 @@ export interface ChatChunk {
     providerReportedCost?: number
     providerReportedCurrency?: string
   }
+}
+
+export interface ProviderRequestStatus {
+  state: 'waiting' | 'receiving' | 'retrying' | 'completed'
+  at: number
+  attempt?: number
+  maxRetries?: number
+  retryAt?: number
+  code?: string
 }
 
 export interface ToolDefinition {

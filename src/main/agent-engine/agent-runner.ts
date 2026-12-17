@@ -34,12 +34,18 @@ import { concurrentToolResults, toolCallSignature, toolRuntimePolicy, ToolObserv
 import type { ExecutionEngineConfig } from '../../shared/types/execution-engine'
 import { ExecutionEngineError } from './execution-engine-worker'
 import { runNativeEngine } from './native-engine-runner'
+import { recentUserBrowserUrl } from '../../shared/desktop-browser'
+import { buildNativeSkillContext } from '../services/skill-service'
 
 export interface AgentRunnerConfig {
   /** Optional test/embedding override; production defaults to Eva userData. */
   nativeSessionRoot?: string
+  /** Set only for the top-level desktop conversation after user opt-in. */
+  harnessBrowserAccess?: import('../../shared/browser-access').HarnessBrowserAccess
+  browserWindow?: import('electron').BrowserWindow
   executionEngine?: ExecutionEngineConfig
   conversationId?: string
+  complexDeliveryMessageId?: string
   agentConfig: AgentConfig
   provider: LLMProvider
   toolRegistry: ToolRegistry
@@ -461,16 +467,20 @@ export class AgentRunner {
         ? '\n\n--- Spreadsheet attachment policy ---\nA spreadsheet attachment is present. Use the structured `spreadsheet` tool first. Make one `inspect` call without a `sheet` argument to get the workbook and sheet overview; inspect an individual sheet only when the first result shows it is necessary. Use `create` or `update` only when the user explicitly requests a file change. Do not write Python, PowerShell, Node, or other scripts for spreadsheet work unless the spreadsheet tool returns an error or explicitly reports that the requested operation is unsupported. If fallback is needed, report the spreadsheet tool failure before using `execute_command`. Do not repeat an identical spreadsheet call.\n'
         : ''
       const modelCapabilityPolicy = this.buildModelCapabilityPolicy(modelCapabilities, activeToolDefs.length > 0)
+      const userBrowserUrl = this.config.browserWindow
+        ? recentUserBrowserUrl([...params.messages, params.newMessage])?.href : undefined
       if (this.config.executionEngine && this.config.executionEngine.id !== 'eva') {
         const nativeHistory = safeAllHistory.filter((message) => !message.progressKind).map(chatMessageToInput)
         const nativeRole = !agentConfig.isBuiltIn || agentConfig.systemPromptCustomized ? agentConfig.systemPrompt : ''
         const instructions = [nativeRole, contextManager.getNativeReferenceContext(), buildCapabilityRecoveryPrompt([]),
-          'Runtime tool boundary: use only tools exposed by this selected native runtime. Eva runtime tools and extensions are unavailable here. For directory listing or searches without a dedicated native tool, use the native shell only if it is exposed. Never invent or invoke tools remembered from earlier runtimes.',
+          buildNativeSkillContext(workspacePath),
+          'Runtime tool boundary: use only tools exposed by this selected runtime. Eva host tools are available only when explicitly registered for this conversation. For directory listing or searches without a dedicated native tool, use the native shell only if it is exposed. Never invent or invoke tools remembered from earlier runtimes.',
+          this.config.browserWindow ? 'For a visible page or sign-in in Eva, use browser_control when it is available. If it is unavailable, ask the user to open the page in the Eva browser pane. Never launch a separate browser, request cookies, or attach a debugger to take over the user’s sign-in.' : '',
           this.config.allowedWritePaths?.length ? `Only these exact files may be modified: ${this.config.allowedWritePaths.join(', ')}.` : '',
           fileAccessGrants?.length ? `Additional authorized folders: ${fileAccessGrants.map((grant) => `${grant.path} (${grant.access})`).join(', ')}.` : '',
         ].filter(Boolean).join('\n\n')
         for await (const event of runNativeEngine({
-          config: this.config, engine: { ...this.config.executionEngine }, history: nativeHistory, instructions,
+          config: this.config, engine: { ...this.config.executionEngine }, history: nativeHistory, instructions, userBrowserUrl,
           userMessageIds: [...params.messages, params.newMessage].filter(message => message.role === 'user').map(message => message.id),
           contextWindow: modelCapabilities.contextWindowTokens || 128_000,
           maxTokens: resolveModelOutputBudget(modelCapabilities, this.config.executionEngine, provider.supportsReasoning(agentConfig.model)),
@@ -726,10 +736,14 @@ export class AgentRunner {
           const visualAttachments = dedupeToolImages(recentVisualAttachments)
           const baseContext: ToolContext = {
             conversationId: this.config.conversationId,
+            complexDeliveryMessageId: this.config.complexDeliveryMessageId,
             workspacePath,
             fileAccessGrants,
             fullFilesystemAccess,
             supportsVisionInput: primarySupportsVision,
+            browserWindow: this.config.browserWindow,
+            userBrowserUrl,
+            harnessBrowserAccess: this.config.browserWindow ? this.config.harnessBrowserAccess ?? {} : undefined,
             requestUserChoice: this.config.requestUserChoice,
             fileService: this.config.fileService,
             terminalService: this.config.terminalService,
@@ -830,10 +844,14 @@ export class AgentRunner {
           ])
           const toolContext: ToolContext = {
             conversationId: this.config.conversationId,
+            complexDeliveryMessageId: this.config.complexDeliveryMessageId,
             workspacePath,
             fileAccessGrants,
             fullFilesystemAccess,
             supportsVisionInput: primarySupportsVision,
+            browserWindow: this.config.browserWindow,
+            userBrowserUrl,
+            harnessBrowserAccess: this.config.browserWindow ? this.config.harnessBrowserAccess ?? {} : undefined,
             requestUserChoice: this.config.requestUserChoice,
             fileService: this.config.fileService,
             terminalService: this.config.terminalService,
@@ -1057,6 +1075,9 @@ export class AgentRunner {
             fileAccessGrants,
             fullFilesystemAccess,
             supportsVisionInput: primarySupportsVision,
+            browserWindow: this.config.browserWindow,
+            userBrowserUrl,
+            harnessBrowserAccess: this.config.browserWindow ? this.config.harnessBrowserAccess ?? {} : undefined,
             requestUserChoice: this.config.requestUserChoice,
             fileService: this.config.fileService,
             terminalService: this.config.terminalService,
@@ -1297,6 +1318,7 @@ export class AgentRunner {
       for await (const chunk of stream) {
         // Check abort between chunks
         if (signal?.aborted) break
+        if (chunk.requestStatus) { yield { type: 'request_status', requestStatus: chunk.requestStatus }; continue }
         if (firstResponseMs === undefined && (chunk.content || chunk.reasoningContent || chunk.toolCalls?.length || chunk.finishReason)) {
           firstResponseMs = Date.now() - modelCallStartedAt
         }

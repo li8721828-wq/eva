@@ -41,6 +41,7 @@ const READ_ONLY_TOOLS = new Set([
 
 const WORKSPACE_WRITE_TOOLS = new Set([
   'record_purpose_progress',
+  'complex_delivery',
   'write_file',
   'edit_file',
   'spreadsheet',
@@ -160,6 +161,7 @@ function buildSummary(toolName: string, args: Record<string, unknown>, category:
 
 interface PendingApproval {
   conversationId: string
+  onceOnly?: boolean
   ownerWebContentsId?: number
   toolName: string
   category: ApprovalCategory
@@ -262,10 +264,11 @@ export function resolvePendingApproval(
   const pending = pendingApprovals.get(approvalId)
   if (!pending) return false
   const scoped = pending.category === 'file-access'
-  if (scoped && (!owner || owner.conversationId !== pending.conversationId || owner.webContentsId !== pending.ownerWebContentsId)) return false
+  const onceOnly = scoped || pending.onceOnly
+  if (onceOnly && (!owner || owner.conversationId !== pending.conversationId || owner.webContentsId !== pending.ownerWebContentsId)) return false
   clearTimeout(pending.timer)
   pendingApprovals.delete(approvalId)
-  if (approved && !scoped && rememberScope === 'session') {
+  if (approved && !onceOnly && rememberScope === 'session') {
     grantCategoryForSession(pending.conversationId, pending.category)
   }
   pending.resolve(approved
@@ -288,6 +291,8 @@ export interface ApprovalFactoryContext {
   window: BrowserWindow | null
   config: ToolApprovalConfig
   allowFileAccessRequests?: boolean
+  /** Set only from the trusted local conversation's full-access grant. */
+  allowBrowserActionsWithoutApproval?: boolean
   /** Called with the card as soon as it exists, wherever it is ultimately shown. */
   onRequested?: (approval: ToolApprovalCard) => void
   /**
@@ -322,23 +327,32 @@ export function createLocalToolApproval(context: ApprovalFactoryContext): (reque
   return async (request: ToolApprovalRequest) => {
     if (request.signal?.aborted) return { approved: false, message: 'The run was cancelled.' }
     const scoped = request.fileAccess
+    const browserClick = request.browserClick === true
+    if (browserClick && (!window || window.isDestroyed() || approvalRelays.has(conversationId))) {
+      return { approved: false, message: 'Browser actions require the owning desktop conversation.' }
+    }
     if (scoped && (!context.allowFileAccessRequests || !window || window.isDestroyed() || approvalRelays.has(conversationId))) {
       return { approved: false, message: 'This run cannot request additional file access. Ask the user to select the file or authorize the folder in the desktop conversation.' }
     }
-    const category = scoped ? 'file-access' : requiresApproval(request.toolCall.name, config.policy)
+    if (!scoped && browserClick && context.allowBrowserActionsWithoutApproval) return { approved: true }
+    const category = scoped ? 'file-access' : browserClick ? 'browser-control' : requiresApproval(request.toolCall.name, config.policy)
     if (category === null) {
       return { approved: true }
     }
 
     // Earlier in this session the user asked not to be prompted again for this
     // category in this conversation, and that decision still holds.
-    if (!scoped && hasSessionGrant(conversationId, category)) {
+    if (!scoped && !browserClick && hasSessionGrant(conversationId, category)) {
       return { approved: true }
     }
     const target = request.fileAccess?.path || request.toolCall.arguments.path || request.toolCall.arguments.file_path
     const signature = toolCallSignature(request.toolCall.name, target
       ? { path: target, scoped: Boolean(scoped) }
-      : request.toolCall.arguments)
+      : browserClick ? {
+          session: request.toolCall.arguments.browserSessionId,
+          action: request.toolCall.arguments.interaction,
+          target: request.toolCall.arguments.selector ?? request.toolCall.arguments.accessibilityNodeId ?? request.toolCall.arguments.key,
+        } : request.toolCall.arguments)
     const previous = blocked.get(signature)
     if (previous) return previous
 
@@ -356,6 +370,7 @@ export function createLocalToolApproval(context: ApprovalFactoryContext): (reque
       arguments: request.toolCall.arguments,
       workspacePath: request.workspacePath,
       category,
+      ...(browserClick ? { onceOnly: true } : {}),
       summary,
       detail,
       requestedAt: Date.now(),
@@ -452,7 +467,8 @@ export function createLocalToolApproval(context: ApprovalFactoryContext): (reque
         }, config.timeoutMs)
         pendingApprovals.set(approvalId, {
           conversationId,
-          ownerWebContentsId: scoped ? window?.webContents.id : undefined,
+          ownerWebContentsId: scoped || browserClick ? window?.webContents.id : undefined,
+          onceOnly: browserClick,
           toolName: request.toolCall.name,
           category,
           resolve: settle,

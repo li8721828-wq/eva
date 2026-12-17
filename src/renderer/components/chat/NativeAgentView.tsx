@@ -13,6 +13,11 @@ import { groupToolActivity } from '@/lib/execution-activity'
 import { canonicalToolName } from '../../../shared/tool-semantics'
 
 const RESULT_IMAGE_TYPES: PreviewImage['mediaType'][] = ['image/png', 'image/jpeg', 'image/webp']
+const TODO_STATUS_LABELS: Record<string, string> = {
+  pending: '待开始',
+  in_progress: '进行中',
+  completed: '已完成',
+}
 
 /** Extension tools such as generate_image attach result files to their native event. */
 function nativeResultImages(items: NativeTranscriptItem[]): PreviewImage[] {
@@ -170,32 +175,40 @@ export function NativeAgentView({
           if (item.kind === 'todo') {
             const todos = item.data?.todos
             if (!Array.isArray(todos)) return null
+            const unfinished = todos.some(todo => todo.status !== 'completed')
+            const needsUpdate = streaming && unfinished && item.todoNeedsUpdate
             return (
               <div
                 key={item.id}
                 className="rounded-lg border border-zinc-200/70 px-3 py-2"
                 aria-label="Harness 任务列表"
               >
-                {todos.map(
-                  (todo: { content: string; status: string }, i: number) => (
+                {needsUpdate && <p className="mb-1 text-xs text-zinc-500">清单近期未更新，显示最后一次汇报。</p>}
+                {!streaming && unfinished && <p className="mb-1 text-xs text-zinc-500">本轮已结束，部分任务未确认完成。</p>}
+                {todos.map((todo: { content: string; status: string }, i: number) => {
+                  const active = todo.status === 'in_progress' && streaming && !needsUpdate
+                  let label = TODO_STATUS_LABELS[todo.status] || todo.status
+                  if (todo.status === 'in_progress' && !active)
+                    label = streaming ? '上次进行中' : '完成未确认'
+                  return (
                     <div
                       key={i}
                       className="flex items-start gap-2 py-1 text-xs leading-5"
                     >
                       {todo.status === 'completed' ? (
                         <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                      ) : todo.status === 'in_progress' && streaming ? (
+                      ) : active ? (
                         <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-violet-500" />
                       ) : (
                         <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-400" />
                       )}
                       <span>{todo.content}</span>
                       <span className="ml-auto shrink-0 text-zinc-400">
-                        {todo.status}
+                        {label}
                       </span>
                     </div>
-                  ),
-                )}
+                  )
+                })}
               </div>
             )
           }

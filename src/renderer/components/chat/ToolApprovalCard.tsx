@@ -136,7 +136,7 @@ export function ToolApprovalCard({ request, onDecide, timeoutMs = 60_000 }: Tool
               <Check className="h-3.5 w-3.5" strokeWidth={2.5} />
               允许（本次）
             </button>
-            {!scoped && <button
+            {!scoped && !request.onceOnly && <button
               type="button"
               disabled={remainingMs <= 0}
               onClick={() => handleDecision(true, 'session')}

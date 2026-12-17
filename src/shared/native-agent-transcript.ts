@@ -13,6 +13,7 @@ export interface NativeTranscriptItem {
   status?: 'running' | 'completed' | 'failed' | 'rejected'
   eventType?: string
   data?: Record<string, unknown>
+  todoNeedsUpdate?: boolean
   callView?: Record<string, unknown>
   resultView?: Record<string, unknown>
 }
@@ -38,6 +39,7 @@ export function projectNativeTranscript(
 ): NativeTranscriptItem[] {
   const items: NativeTranscriptItem[] = [],
     byId = new Map<string, NativeTranscriptItem>()
+  const todoSteps = new Map<string, number>()
   const obtain = (id: string, kind: NativeTranscriptItem['kind']) => {
     let item = byId.get(id)
     if (!item) {
@@ -99,7 +101,17 @@ export function projectNativeTranscript(
     } else if (event.type === 'todo') {
       Object.assign(obtain(`${event.runId}:todos`, 'todo'), {
         data: event.data,
+        todoNeedsUpdate: false,
       })
+      todoSteps.set(event.runId, 0)
+    } else if (event.type === 'step_end' || event.type === 'turn_start') {
+      const todo = byId.get(`${event.runId}:todos`)
+      if (todo && !todo.todoNeedsUpdate) {
+        // The first end belongs to the step that wrote the checklist.
+        const steps = (todoSteps.get(event.runId) ?? 0) + 1
+        todoSteps.set(event.runId, steps)
+        todo.todoNeedsUpdate = event.type === 'turn_start' || steps >= 3
+      }
     } else if (event.type === 'goal') {
       Object.assign(obtain(`${event.runId}:goal`, 'goal'), { data: event.data })
     } else if (

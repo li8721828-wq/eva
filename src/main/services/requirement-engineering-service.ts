@@ -6,7 +6,7 @@ import type { ProviderRegistry } from '../providers'
 import type { ProjectIndexService } from './project-index-service'
 import type { ChatDocumentAttachment, Conversation } from '../../shared/types/conversation'
 import { inferModelCapabilities, resolveModelOutputBudget } from '../../shared/model-capabilities'
-import { CONTEXT_SAFETY_RESERVE_TOKENS, getModelContextWindowTokens } from '../../shared/constants'
+import { getModelInputBudgetTokens } from '../../shared/constants'
 import { estimateTextTokens } from '../../shared/token-estimate'
 import type { RequirementClarificationAnswer, RequirementClarificationQuestion, RequirementDocument, RequirementDocumentStage, RequirementEvaluation, RequirementHostVerification, RequirementProgress, RequirementReleaseStage, RequirementRun, RequirementUnresolvedItem, SpecificationBlockerCategory, SpecificationResolutionQuestion, SubmitClarificationAnswersInput, SubmitCodingInput, SubmitDslInput, SubmitHostVerificationInput, SubmitRequirementInput, SubmitRequirementModelingInput, SubmitSpecificationInput, SubmitSpecificationResolutionInput } from '../../shared/types/requirement-engineering'
 import { getStorage } from '../storage'
@@ -2059,7 +2059,7 @@ ${sourcePack}`,
     if (!provider || !model) return null
     const profile = this.providers.getModelCapabilities(providerId, model) ?? inferModelCapabilities(provider.type, model)
     const maxTokens = resolveModelOutputBudget(profile, undefined, false)
-    const inputBudgetTokens = Math.max(1, (profile.contextWindowTokens || getModelContextWindowTokens(model)) - maxTokens - CONTEXT_SAFETY_RESERVE_TOKENS)
+    const inputBudgetTokens = getModelInputBudgetTokens(model, profile.contextWindowTokens, maxTokens)
     return { providerId, model, provider, maxTokens, inputBudgetTokens }
   }
 

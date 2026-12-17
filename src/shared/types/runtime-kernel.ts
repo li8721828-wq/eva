@@ -1,4 +1,4 @@
-export const RUNTIME_PROCESS_KINDS = ['agent', 'goal', 'team'] as const
+export const RUNTIME_PROCESS_KINDS = ['agent', 'goal', 'team', 'delivery'] as const
 export type RuntimeProcessKind = typeof RUNTIME_PROCESS_KINDS[number]
 
 export const RUNTIME_PROCESS_STATUSES = ['queued', 'running', 'paused', 'completed', 'failed', 'cancelled', 'interrupted'] as const

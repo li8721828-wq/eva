@@ -11,7 +11,7 @@ import {
   type RunParams,
 } from '../../src/main/agent-engine/agent-runner'
 import { ContextManager } from '../../src/main/agent-engine/context'
-import { ToolRegistry } from '../../src/main/tools'
+import { ToolRegistry, type ToolContext } from '../../src/main/tools'
 import { AgentRunEventStore } from '../../src/main/storage/agent-run-event-store'
 import type { AgentConfig, AgentEvent } from '../../src/shared/types/agent'
 import type {
@@ -81,6 +81,7 @@ type Request = {
   messages: ChatMessageInput[]
   tools?: ToolDefinition[]
   nativeToolCallsOnly?: boolean
+  retryOwner?: 'engine'
   maxTokens?: number
   reasoning?: { enabled: boolean; effort?: string }
 }
@@ -112,8 +113,10 @@ async function fixture(
     fullFilesystemAccess?: boolean
     localFullAccess?: boolean
     withImageExtension?: boolean
+    withDeliveryExtension?: boolean
     requestToolApproval?: (request: ToolApprovalRequest) => Promise<ToolApprovalDecision>
     responseFor?: (request: Request, index: number) => ChatChunk | Error
+    requestStatus?: boolean
   } = {},
 ) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'eva-native-test-'))
@@ -141,6 +144,12 @@ async function fixture(
       execute: oldCore,
     })
   const extension = vi.fn(async () => 'real Eva extension observation')
+  const deliveryExtension = vi.fn(async (_input: Record<string, unknown>, _context: ToolContext) => 'complex delivery started in the current chat')
+  if (options.withDeliveryExtension) registry.register({
+    definition: { name: 'complex_delivery', description: 'Start the reviewed delivery.', parameters: { type: 'object',
+      properties: { action: { type: 'string' } }, required: ['action'] } },
+    execute: deliveryExtension,
+  })
   const mutatingExtension = vi.fn(async () => {
     await fs.writeFile(path.join(dir, 'partial.txt'), 'partially applied')
     throw new Error('partial extension failure')
@@ -187,7 +196,8 @@ async function fixture(
   const build = vi.spyOn(context, 'buildContext'),
     prompt = vi.spyOn(context, 'buildSystemPrompt')
   const runner = new AgentRunner({
-    conversationId: options.persistent ? 'c' : undefined,
+    conversationId: options.persistent || options.withDeliveryExtension ? 'c' : undefined,
+    complexDeliveryMessageId: options.withDeliveryExtension ? 'turn' : undefined,
     nativeSessionRoot: path.join(dir, 'native-sessions'),
     maxIterations: options.maxIterations,
     executionEngine: {
@@ -216,6 +226,7 @@ async function fixture(
           const scripted = responses[calls++] || answer
           const response = options.responseFor?.(request, calls) || scripted
           if (response instanceof Error) throw response
+          if (options.requestStatus) yield { content: '', requestStatus: { state: 'waiting' as const, at: Date.now() } }
           yield response
           await options.afterChunk?.()
         },
@@ -259,6 +270,7 @@ async function fixture(
     requests,
     oldCore,
     extension,
+    deliveryExtension,
     mutatingExtension,
     approve,
     build,
@@ -281,10 +293,69 @@ async function collect(runner: AgentRunner, request = input) {
   return events
 }
 
+it.each(['eva', 'pi', 'deepseek-harness'] as const)(
+  '%s offers the registered complex delivery tool and routes the model tool call through the host', async engine => {
+    const f = await fixture(engine, [call('complex_delivery', 'delivery-1', { action: 'start' }), answer],
+      { withDeliveryExtension: true, allowedTools: ['complex_delivery'] })
+    try {
+      const events = await collect(f.runner)
+      expect(f.requests[0].tools?.map(tool => tool.name)).toContain('complex_delivery')
+      expect(f.deliveryExtension).toHaveBeenCalledOnce()
+      expect(f.deliveryExtension.mock.calls[0]?.[1]).toMatchObject({ conversationId: 'c', complexDeliveryMessageId: 'turn' })
+      expect(events).toContainEqual(expect.objectContaining({ type: 'tool_result',
+        toolResult: expect.objectContaining({ name: 'complex_delivery', result: 'complex delivery started in the current chat', isError: false }) }))
+    } finally {
+      await f.close()
+    }
+  },
+)
+
 // Native SDKs and filesystem/process implementations are real; model responses are scripted.
 describe.each(['pi', 'deepseek-harness'] as const)(
   '%s native backend',
   (engine) => {
+    it('does not add a native output cap when auto metadata is unknown', async () => {
+      const f = await fixture(engine, [answer])
+      try {
+        const events = await collect(f.runner)
+        expect(events.filter(event => event.type === 'error')).toEqual([])
+        expect(f.requests[0].maxTokens).toBeUndefined()
+      } finally { await f.close() }
+    }, 15_000)
+    it('uses the declared model output limit without a quarter-context cap', async () => {
+      const f = await fixture(engine, [answer], { contextWindow: 1_000_000, maxOutputTokens: 393_216 })
+      try {
+        const events = await collect(f.runner)
+        expect(events.filter(event => event.type === 'error')).toEqual([])
+        expect(f.requests[0].maxTokens).toBe(393_216)
+      } finally { await f.close() }
+    }, 15_000)
+    it('explains model output exhaustion instead of reporting an empty final answer', async () => {
+      const f = await fixture(engine, [{ content: '', reasoningContent: 'Scripted provider response.', finishReason: 'length' }])
+      try {
+        const events = await collect(f.runner)
+        expect(events.find(event => event.type === 'error')?.error).toContain('输出上限')
+        expect(events.find(event => event.type === 'done')?.content).toBe('')
+      } finally { await f.close() }
+    }, 15_000)
+    it('never executes a tool from a response stopped by the output limit', async () => {
+      const f = await fixture(engine, [{ ...call('write', 'truncated-write', { ...argsFor(engine, 'a.txt'), content: 'must not write' }), finishReason: 'length' }])
+      try {
+        const events = await collect(f.runner)
+        expect(events.find(event => event.type === 'error')?.error).toContain('输出上限')
+        expect(await fs.readFile(path.join(f.dir, 'a.txt'), 'utf8')).toBe('before\n')
+      } finally { await f.close() }
+    }, 15_000)
+    it('publishes host request status without sending it as native model content', async () => {
+      const f = await fixture(engine, [answer], { requestStatus: true })
+      try {
+        const events = await collect(f.runner)
+        expect(events.filter(event => event.type === 'error')).toEqual([])
+        expect(events.find(event => event.type === 'request_status')?.requestStatus?.state).toBe('waiting')
+        expect(events.find(event => event.type === 'done')?.content).toBe('Complete.')
+        expect(f.requests[0].retryOwner).toBe(engine === 'deepseek-harness' ? 'engine' : undefined)
+      } finally { await f.close() }
+    }, 15_000)
     it('publishes explicit provider reasoning separately without exposing SDK internals or changing request settings', async () => {
       const f = await fixture(engine, [{ ...answer, reasoningContent: 'Public provider summary.' }], { processOutput: 'compact', showThinking: false })
       try {
@@ -420,29 +491,42 @@ describe.each(['pi', 'deepseek-harness'] as const)(
         }
       }, 20_000)
       it('publishes the real Harness todo list and updates its native session', async () => {
-        const todos = [
-          { content: 'Verify native planning', status: 'completed' },
+        const initial = [
+          { content: 'Read the file', status: 'in_progress' },
+          { content: 'Verify the result', status: 'pending' },
+        ]
+        const updated = [
+          { content: 'Read the file', status: 'completed' },
+          { content: 'Verify the result', status: 'in_progress' },
         ]
         const f = await fixture(
           engine,
-          [call('todo_write', 'todo-1', { todos }), answer],
-          { allowedTools: ['create_execution_plan'] },
+          [
+            call('todo_write', 'todo-1', { todos: initial }),
+            call('read', 'todo-read-1', { file_path: 'a.txt' }),
+            call('read', 'todo-read-2', { file_path: 'a.txt' }),
+            call('todo_write', 'todo-2', { todos: updated }),
+            answer,
+          ],
+          { allowedTools: ['create_execution_plan', 'read_file'] },
         )
         try {
           const events = await collect(f.runner)
           expect(events.filter((e) => e.type === 'error')).toEqual([])
           expect(
-            events.find((e) => e.nativeEvent?.type === 'todo')?.nativeEvent
-              ?.data?.todos,
-          ).toEqual(todos)
+            events.filter((e) => e.nativeEvent?.type === 'todo')
+              .map((e) => e.nativeEvent?.data?.todos),
+          ).toEqual([initial, updated])
           expect(f.oldCore).not.toHaveBeenCalled()
+          expect(f.requests).toHaveLength(5)
+          const systemPrompts = f.requests.map(request => request.messages.find(message => message.role === 'system')?.content)
+          expect(systemPrompts[0]).toContain('update the complete list between task boundaries')
+          const reminded = 'The visible task list has not been updated'
+          expect(systemPrompts.map(prompt => prompt?.includes(reminded))).toEqual([false, false, false, true, false])
+          expect(systemPrompts[3]).toContain(JSON.stringify(initial))
           expect(
-            f.requests[0].tools?.some((t) => t.name === 'todo_write'),
-          ).toBe(true)
-          expect(
-            events.find((e) => e.toolResult?.name === 'todo_write')?.toolResult
-              ?.isError,
-          ).toBe(false)
+            events.filter((e) => e.toolResult?.name === 'todo_write').map(e => e.toolResult?.isError),
+          ).toEqual([false, false])
         } finally {
           await f.close()
         }
@@ -484,6 +568,14 @@ describe.each(['pi', 'deepseek-harness'] as const)(
         expect(events.filter(e => e.type === 'error')).toEqual([])
         expect(events.some(e => e.nativeEvent?.type === 'session' && e.nativeEvent.data?.resumed)).toBe(true)
         expect(f.requests).toHaveLength(2)
+        for (const request of f.requests) {
+          const system = request.messages.filter(message => message.role === 'system').map(message => message.content).join('\n')
+          expect(system).toContain(`Project Eva skills: ${path.join(f.dir, '.eva', 'skills')}`)
+          expect(system).toContain('Global Eva skills:')
+          expect(system).toContain('Do not probe other agents’ configuration or skill folders')
+          expect(system).toContain('use only skills explicitly attached through Eva')
+          expect(request.tools?.every(tool => tool.name !== 'load_skill')).toBe(true)
+        }
       } finally { await f.close() }
     }, 20_000)
     it('resumes the SDK session instead of rebuilding it from rendered Eva history', async () => {
@@ -532,6 +624,24 @@ describe.each(['pi', 'deepseek-harness'] as const)(
       } finally {
         await f.close()
       }
+    }, 20_000)
+    it('updates a persisted output budget when returning to auto or raising the explicit budget', async () => {
+      const options = { persistent: true, outputTokenBudget: 16384 as number | undefined }
+      const f = await fixture(engine, [answer, answer, answer], options)
+      try {
+        expect((await collect(f.runner)).filter(e => e.type === 'error')).toEqual([])
+        const messages = [input.newMessage]
+        for (const [index, budget] of [undefined, 60000].entries()) {
+          options.outputTokenBudget = budget
+          const newMessage = { ...input.newMessage, id: `budget-${index}`, content: 'Continue the existing conversation.' }
+          const events = await collect(f.runner, { messages: [...messages], newMessage })
+          expect(events.filter(e => e.type === 'error')).toEqual([])
+          expect(events.some(e => e.nativeEvent?.type === 'session' && e.nativeEvent.data?.resumed)).toBe(true)
+          messages.push(newMessage)
+        }
+        expect(f.requests.map(request => request.maxTokens)).toEqual([16384, undefined, 60000])
+        expect(f.requests[2].messages.some(message => message.role === 'assistant' && message.content.includes(answer.content))).toBe(true)
+      } finally { await f.close() }
     }, 20_000)
     it('publishes native text before the provider stream finishes', async () => {
       let release!: () => void

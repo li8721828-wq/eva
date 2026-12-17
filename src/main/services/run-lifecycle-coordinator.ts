@@ -24,7 +24,7 @@ export class RunLifecycleCoordinator {
     const results = await Promise.allSettled([
       this.runtimeRuns?.transition(processId, status, detail, metrics),
       this.conversations?.updateConversation(process.conversationId, {
-        executionStatus: status === 'interrupted' ? 'failed' : status === 'queued' ? 'running' : status === 'paused' ? 'paused' : status === 'completed' ? 'completed' : status === 'cancelled' ? 'cancelled' : 'failed',
+        executionStatus: status === 'interrupted' ? 'failed' : status === 'queued' || status === 'running' ? 'running' : status === 'paused' ? 'paused' : status === 'completed' ? 'completed' : status === 'cancelled' ? 'cancelled' : 'failed',
         executionUpdatedAt: Date.now(),
       }),
     ])

@@ -1,7 +1,8 @@
+import { ToolDispatcher } from '../services/tool-dispatcher'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { AgentRunnerConfig } from './agent-runner'
 import type { AgentEvent } from '../../shared/types/agent'
 import type {
@@ -41,8 +42,9 @@ interface Options {
   history: ChatMessageInput[]
   userMessageIds?: string[]
   instructions: string
+  userBrowserUrl?: string
   contextWindow: number
-  maxTokens: number
+  maxTokens?: number
   supportsVision: boolean
   signal: AbortSignal
   sandbox: SandboxContext | null
@@ -58,6 +60,18 @@ export async function* runNativeEngine(o: Options): AsyncGenerator<AgentEvent> {
   const reasoning = resolveProviderReasoning(c.provider, c.agentConfig.model,
     c.provider.supportsReasoning(c.agentConfig.model) && c.agentConfig.showThinking ? { enabled: true } : undefined)
   const workspacePath = c.workspacePath || os.homedir()
+  const browserAccess = o.engine.id === 'deepseek-harness' && c.conversationId && c.requestToolApproval
+    && !c.allowedWritePaths?.length && c.agentConfig.tools.includes('browser_control') ? c.harnessBrowserAccess : undefined
+  const browser = browserAccess && c.toolRegistry.get('browser_control')?.definition
+  const delivery = c.complexDeliveryMessageId && c.conversationId && !c.allowedWritePaths?.length
+    && c.agentConfig.tools.includes('complex_delivery') ? c.toolRegistry.get('complex_delivery')?.definition : undefined
+  const extensionNames = [browser?.name, delivery?.name].filter((name): name is string => Boolean(name))
+  const dispatchExtension = new ToolDispatcher({
+    toolRegistry: c.toolRegistry,
+    agentTools: extensionNames,
+    requestToolApproval: executionApproval(c),
+  })
+  const toolProfile = browser ? `harness-browser-v1:${createHash('sha256').update(JSON.stringify(browserAccess)).digest('hex')}` as const : 'runtime-only-v1'
   const session = await prepareNativeSession({
     root: c.nativeSessionRoot,
     conversationId: c.conversationId,
@@ -65,6 +79,7 @@ export async function* runNativeEngine(o: Options): AsyncGenerator<AgentEvent> {
     workspacePath,
     history: o.history,
     userMessageIds: o.userMessageIds,
+    toolProfile: delivery ? `${toolProfile}:complex-delivery-v1` : toolProfile,
   })
   const allowed = c.agentConfig.tools
   const nativeGoal =
@@ -203,6 +218,8 @@ export async function* runNativeEngine(o: Options): AsyncGenerator<AgentEvent> {
         instructions: o.instructions,
         projectContext,
         capabilities,
+        ...(browser && { browser: { definition: browser, localhostOrigin: browserAccess?.requestedOrigin ?? browserAccess?.localhostOrigin } }),
+        ...(delivery && { complexDelivery: delivery }),
         model: {
           id: c.agentConfig.model,
           contextWindow: o.contextWindow,
@@ -214,6 +231,10 @@ export async function* runNativeEngine(o: Options): AsyncGenerator<AgentEvent> {
     })) {
       if (o.signal.aborted) break
       const p = request.params
+      if (request.method === 'provider-status') {
+        yield { type: 'request_status', requestStatus: p.status }
+        continue
+      }
       if (request.method === 'provider-reasoning') {
         if (typeof p.content === 'string' && p.content) yield { type: 'reasoning', content: p.content, reasoningSource: 'provider-response' }
         continue
@@ -231,6 +252,9 @@ export async function* runNativeEngine(o: Options): AsyncGenerator<AgentEvent> {
       if (request.method === 'complete') {
         await Promise.allSettled([...modelTasks])
         complete = true
+        if (p.finishReason === 'length') throw new ExecutionEngineError(
+          '模型达到本次请求或模型服务的输出上限，本轮尚未完成。已返回的内容和工具结果仍保留，可核对输出预算或保留结果继续；不要自动重放已执行的操作。',
+        )
         if (typeof p.content !== 'string' || !p.content.trim())
           throw new ExecutionEngineError(
             '原生执行后端结束，但没有给出最终答复。',
@@ -283,15 +307,20 @@ export async function* runNativeEngine(o: Options): AsyncGenerator<AgentEvent> {
                   : {}),
                 maxTokens:
                   Number.isInteger(p.maxTokens) && p.maxTokens > 0
-                    ? Math.min(maxTokens, p.maxTokens)
+                    ? Math.min(maxTokens ?? Infinity, p.maxTokens)
                     : maxTokens,
                 stream: true,
                 nativeToolCallsOnly: true,
+                retryOwner: o.engine.id === 'deepseek-harness' ? 'engine' : undefined,
                 reasoning,
               },
               AbortSignal.any([o.signal, transportAbort.signal]),
             )) {
               if (o.signal.aborted) break
+              if (chunk.requestStatus) {
+                if (p.purpose !== 'compaction') request.providerStatus(chunk.requestStatus)
+                continue
+              }
               firstResponse ??= Date.now() - started
               if (chunk.usage) usage = chunk.usage
               // API-visible response only; SDK-internal/compaction reasoning
@@ -487,7 +516,62 @@ export async function* runNativeEngine(o: Options): AsyncGenerator<AgentEvent> {
         }
         request.respond({})
       } else if (request.method === 'extension') {
-        throw new ExecutionEngineError('当前原生运行时不接受 Eva 工具调用。')
+        if (typeof p.name !== 'string' || !extensionNames.includes(p.name) || typeof p.id !== 'string' || !p.id
+          || !p.arguments || typeof p.arguments !== 'object' || Array.isArray(p.arguments)) {
+          request.reject({ message: 'This host tool is not enabled for the current conversation.' })
+          continue
+        }
+        if (seenIds.has(p.id)) {
+          request.reject({ message: 'This tool call ID was already used. No additional action was executed.' })
+          continue
+        }
+        seenIds.add(p.id)
+        const call = { id: p.id, name: p.name, arguments: p.arguments }
+        const started = Date.now()
+        const item = { id: randomUUID(), kind: 'tool_call' as const, name: call.name }
+        const metadata = { toolCallId: call.id, executionEngine: o.engine.id, nativeTool: false, toolImplementation: 'eva-extension' }
+        yield { type: 'text_reset' }
+        yield { type: 'tool_call', toolCall: call }
+        yield native({ type: 'tool_start', toolCallId: call.id, name: call.name,
+          data: { arguments: call.arguments, implementation: 'eva-extension' } })
+        await c.eventStore?.appendLifecycle(o.runId, o.turnId, 'tool_started', { ...item, status: 'started' }, metadata)
+        const signature = toolCallSignature(call.name, call.arguments)
+        const hostResult = failedActions.has(signature)
+          ? { result: 'Error: A failed browser action cannot be automatically replayed.', isError: true }
+          : await dispatchExtension.dispatch({
+            ...call, signal: o.signal,
+            context: {
+              conversationId: c.conversationId, workspacePath: c.workspacePath, harnessBrowserAccess: browserAccess, browserWindow: c.browserWindow,
+              complexDeliveryMessageId: c.complexDeliveryMessageId,
+              userBrowserUrl: o.userBrowserUrl,
+              fileService: c.fileService, terminalService: c.terminalService, supportsVisionInput: o.supportsVision,
+            },
+          })
+        if (o.signal.aborted) break
+        if (hostResult.isError && call.name === browser?.name && call.arguments.action === 'interact') failedActions.add(signature)
+        const durationMs = Date.now() - started
+        const protocol = {
+          ...hostResult.protocol ?? createExecutionEnvelope('action', 'failed'),
+          durationMs,
+          data: { ...hostResult.protocol?.data, ...metadata },
+        }
+        await c.eventStore?.appendLifecycle(o.runId, o.turnId, 'tool_completed', {
+          ...item, status: hostResult.isError ? 'failed' : 'completed', content: hostResult.result.slice(0, 1000),
+        }, { ...metadata, durationMs }).catch(() => undefined)
+        const images = hostResult.images
+        o.onTool({ name: call.name, durationMs, isError: hostResult.isError })
+        yield native({ type: 'tool_end', toolCallId: call.id, name: call.name, content: hostResult.result,
+          data: { isError: hostResult.isError, protocol, images } })
+        yield { type: 'tool_result', toolResult: { ...hostResult, protocol, toolCallId: call.id, name: call.name } }
+        let image: { data: string; mediaType: string; name: string } | undefined
+        if (o.supportsVision && images?.[0]) {
+          const resultImage = images[0]
+          try {
+            const bytes = await fs.promises.readFile(resultImage.path)
+            if (bytes.length <= 8 * 1024 * 1024) image = { data: bytes.toString('base64'), mediaType: resultImage.mediaType, name: resultImage.name }
+          } catch { /* The transcript still carries the host result and its screenshot reference. */ }
+        }
+        request.respond({ text: hostResult.result, isError: hostResult.isError, image })
       } else if (request.method === 'tool-rejected') {
         if (
           typeof p.id !== 'string' ||

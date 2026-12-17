@@ -9,6 +9,8 @@ import { appendNativeEvent } from '../../shared/native-agent-transcript'
 import { pushToast } from './use-toast-store'
 
 export interface ConversationStreamState {
+  requestStatus?: import('../../shared/types/provider').ProviderRequestStatus
+  lastActivityAt?: number
   nativeAgent?: NativeAgentTranscript
   isStreaming: boolean
   agentId?: string
@@ -74,6 +76,7 @@ interface ChatState extends ChatDraft {
   loadingEarlier: boolean
   loadEarlier: () => Promise<void>
   error: string | null
+  recoverableError?: { conversationId: string; error: string; unsaved: boolean }
 
   // Data setters
   setConversations: (conversations: Conversation[]) => void
@@ -108,6 +111,7 @@ interface ChatState extends ChatDraft {
   setConversationGitBranch: (id: string, branch: string) => Promise<void>
   sendMessage: (agentId?: string, replay?: ChatMessage) => Promise<void>
   abortStream: () => void
+  continueAfterError: () => Promise<void>
   decideGoalConfirmation: (conversationId: string, confirmationId: string, approved: boolean) => Promise<void>
   decideToolApproval: (conversationId: string, approvalId: string, approved: boolean, rememberScope?: 'once' | 'session') => Promise<void>
   decideAskUser: (conversationId: string, askId: string, optionId: string) => Promise<void>
@@ -133,7 +137,7 @@ function switchChat(state: ChatState, id: string | null): Partial<ChatState> {
   const drafts = { ...state.drafts, [state.currentConversationId ?? '']: chatDraft(state) }
   const restored = drafts[id ?? ''] ?? emptyDraft()
   delete drafts[id ?? '']
-  return { currentConversationId: id, drafts, ...restored, historyOffset: null, loadingEarlier: false }
+    return { currentConversationId: id, drafts, ...restored, historyOffset: null, loadingEarlier: false, error: null, recoverableError: undefined }
 }
 
 function generateId(): string {
@@ -209,7 +213,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setReferenceImages: (images) => set({ referenceImages: images }),
   setDocumentAttachments: (attachments) => set({ documentAttachments: attachments }),
   setAttachedSkill: (skill) => set({ attachedSkill: skill }),
-  setError: (error) => set({ error }),
+  setError: (error) => set({ error, recoverableError: undefined }),
   startRequirementProgress: (conversationId, message) => {
     const progress: RequirementProgress = { conversationId, stage: 'source', message, phase: 'started' }
     set((state) => ({
@@ -663,6 +667,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  continueAfterError: async () => {
+    const state = get(), id = state.currentConversationId, failure = state.recoverableError
+    const conversation = state.conversations.find(item => item.id === id)
+    if (!id || !failure || failure.conversationId !== id || failure.error !== state.error || failure.unsaved
+      || state.streamingByConversation[id]?.isStreaming || !conversation || conversation.channel
+      || conversation.executionStatus !== 'failed' || (conversation.mode && conversation.mode !== 'normal')
+      || conversation.parentConversationId || conversation.symposium || conversation.requirementImplementation) return
+    // A new instruction continues from durable history; it does not replay the failed user request.
+    await get().sendMessage(undefined, { id: generateId(), conversationId: id, role: 'user', timestamp: Date.now(),
+      content: '继续上次未完成的任务。先核对已保存的回复、工具结果和当前文件，只完成剩余工作。对上次结果未确认的写入或命令先核实状态，不要自动重复执行。' })
+  },
+
   abortStream: () => {
     const { currentConversationId } = get()
     if (!currentConversationId) return
@@ -749,6 +765,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
   appendStreamEvent: (event) => {
     const conversationId = event.conversationId
     if (!conversationId) return
+    if (['native_event', 'text_delta', 'reasoning_delta', 'tool_call_start', 'tool_result'].includes(event.type)) {
+      set(state => {
+        const stream = state.streamingByConversation[conversationId]
+        return stream?.isStreaming ? { streamingByConversation: { ...state.streamingByConversation,
+          [conversationId]: { ...stream, lastActivityAt: event.nativeEvent?.timestamp ?? Date.now() } } } : {}
+      })
+    }
     const agentIdentity = event.agentName
       ? { agentId: event.agentId, agentName: event.agentName }
       : {}
@@ -771,6 +794,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ...stream, ...agentIdentity, isStreaming: true, content,
             ...(['text_delta', 'tool_start', 'message_end'].includes(nativeEvent.type) ? { reasoningActive: false } : {}),
             nativeAgent: { engine: nativeEvent.engine, events: nextEvents },
+          } } }
+        })
+        break
+      }
+      case 'request_status': {
+        if (!event.requestStatus) break
+        set(state => {
+          const stream = state.streamingByConversation[conversationId]
+          if (stream && !stream.isStreaming) return {}
+          return { streamingByConversation: { ...state.streamingByConversation, [conversationId]: {
+            ...(stream || createIdleStream()), ...agentIdentity, isStreaming: true, requestStatus: event.requestStatus,
           } } }
         })
         break
@@ -1126,6 +1160,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           // leave a bubble that storage does not contain.
           pendingMessageIds: Object.fromEntries(Object.entries(s.pendingMessageIds).filter(([id]) => id !== conversationId)),
           error: s.currentConversationId === conversationId ? errorMsg : s.error,
+          recoverableError: s.currentConversationId === conversationId ? { conversationId, error: errorMsg, unsaved: Boolean(event.unsavedMessageId) } : s.recoverableError,
         }))
         // The main process persists the canonical failure message and then
         // emits a conversation refresh. Avoid showing a second, transient

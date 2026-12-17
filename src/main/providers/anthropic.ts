@@ -1,7 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk'
 import type { ChatParams, ChatChunk, ChatMessageInput, ProviderModelOption, ToolDefinition } from '../../shared/types/provider'
 import type { LLMProvider, ProviderCreateOptions } from './base-provider'
-import { withRetry, classifyError } from './errors'
+import { classifyError, InvalidRequestError } from './errors'
+import { ProviderRequest, requestStream, MODEL_COMPLETE_TIMEOUT_MS } from './request-lifecycle'
 import { inferModelCapabilities, isOutputTokenLimit } from '../../shared/model-capabilities'
 import { reasoningCapabilityForModel, reasoningRequest, selectedReasoning } from '../../shared/model-reasoning'
 
@@ -14,6 +15,7 @@ export class AnthropicProvider implements LLMProvider {
   private baseUrl: string
   private defaultModel?: string
   private readonly models: ProviderCreateOptions['models']
+  private readonly discoveredOutputLimits = new Map<string, number>()
 
   constructor(id: string, name: string, options: ProviderCreateOptions) {
     this.id = id
@@ -24,6 +26,7 @@ export class AnthropicProvider implements LLMProvider {
     this.models = options.models || []
 
     this.client = new Anthropic({
+      maxRetries: 0, timeout: MODEL_COMPLETE_TIMEOUT_MS,
       apiKey: options.apiKey,
       baseURL: options.baseUrl,
     })
@@ -35,12 +38,30 @@ export class AnthropicProvider implements LLMProvider {
 
   getReasoningSelection(model: string) { return selectedReasoning('anthropic', model, this.models) }
 
+  private async outputParams(params: ChatParams, request: ProviderRequest): Promise<ChatParams & { maxTokens: number }> {
+    const model = params.model || this.defaultModel || 'claude-sonnet-4-20250514'
+    let maxTokens = [params.maxTokens, this.models?.find(item => item.id === model)?.capabilities?.maxOutputTokens,
+      this.discoveredOutputLimits.get(model)].find(isOutputTokenLimit)
+    if (maxTokens === undefined) {
+      // Messages requires max_tokens. Discover the real value rather than inventing a budget.
+      try { await request.retry(() => this.listModels(request.signal), params) }
+      catch (error) {
+        request.signal.throwIfAborted()
+        throw new InvalidRequestError(`无法读取此 Messages 连接的模型输出上限。请刷新模型信息或明确填写输出预算。${error instanceof Error ? error.message : ''}`, this.id)
+      }
+      maxTokens = this.discoveredOutputLimits.get(model)
+    }
+    if (maxTokens === undefined) throw new InvalidRequestError('此 Messages 接口要求输出额度，但连接未提供该模型的输出上限。请刷新模型信息，或明确填写输出预算；Eva 不会自动添加固定上限。', this.id)
+    return { ...params, model, maxTokens }
+  }
+
   private reasoningFields(params: ChatParams): Record<string, unknown> {
     const reasoning = params.reasoning ?? reasoningRequest(this.getReasoningSelection(params.model))
     if (!reasoning?.enabled) return { temperature: params.temperature, ...(reasoning?.effort === 'none' ? { thinking: { type: 'disabled' } } : {}) }
     if (reasoningCapabilityForModel('anthropic', params.model, this.models)?.mode === 'anthropic-adaptive')
       return { thinking: { type: 'adaptive' }, ...(reasoning.effort ? { output_config: { effort: reasoning.effort } } : {}) }
-    const maxTokens = params.maxTokens || 4096
+    const maxTokens = params.maxTokens
+    if (!isOutputTokenLimit(maxTokens)) throw new InvalidRequestError('The Messages API requires a declared model limit or an explicit output budget.', this.id)
     if (maxTokens <= 1024) throw new Error('Thinking requires an output limit above 1024 tokens.')
     const budgets = { minimal: 1024, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 32768, none: 1024 }
     const requested = reasoning.budgetTokens || budgets[reasoning.effort || 'low']
@@ -124,16 +145,22 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   async *chat(params: ChatParams, signal?: AbortSignal): AsyncIterable<ChatChunk> {
+    yield* requestStream(this.id, params, signal, request => this.chatStream(params, request))
+  }
+
+  private async *chatStream(params: ChatParams, request: ProviderRequest): AsyncIterable<ChatChunk> {
+    const signal = request.signal
+    params = await this.outputParams(params, request)
     // Extract system message
     const systemMessage = params.messages.find((m) => m.role === 'system')
     const userMessages = params.messages.filter((m) => m.role !== 'system')
 
-    const stream = await withRetry(
+    const stream = await request.retry(
       () =>
         this.client.messages.create(
           {
             model: params.model || this.defaultModel || 'claude-sonnet-4-20250514',
-            max_tokens: params.maxTokens || 4096,
+            max_tokens: params.maxTokens!,
             system: systemMessage?.content,
             messages: this.convertMessages(userMessages),
             tools: this.convertTools(params.tools),
@@ -142,14 +169,14 @@ export class AnthropicProvider implements LLMProvider {
           } as any,
           { signal }
         ),
-      this.id
+      params
     )
 
     // Track tool use blocks for assembling complete tool calls
     const toolUseBlocks: Map<number, { id: string; name: string; inputJson: string }> = new Map()
     let currentBlockIndex = -1
 
-    for await (const event of stream as any) {
+    for await (const event of request.read(stream as unknown as AsyncIterable<any>, event => ['content_block_delta', 'content_block_stop', 'message_delta', 'message_stop'].includes(event.type))) {
       switch (event.type) {
         case 'content_block_start': {
           const block = event.content_block
@@ -246,15 +273,23 @@ export class AnthropicProvider implements LLMProvider {
     finishReason?: ChatChunk['finishReason']
     usage?: { promptTokens: number; completionTokens: number }
   }> {
+    const request = new ProviderRequest(this.id, signal, false)
+    try { return await this.completeRequest(params, request) }
+    finally { request.dispose() }
+  }
+
+  private async completeRequest(params: ChatParams, request: ProviderRequest): ReturnType<LLMProvider['chatComplete']> {
+    const signal = request.signal
+    params = await this.outputParams(params, request)
     const systemMessage = params.messages.find((m) => m.role === 'system')
     const userMessages = params.messages.filter((m) => m.role !== 'system')
 
-    const response = await withRetry(
+    const response = await request.retry(
       () =>
         this.client.messages.create(
           {
             model: params.model || this.defaultModel || 'claude-sonnet-4-20250514',
-            max_tokens: params.maxTokens || 4096,
+            max_tokens: params.maxTokens!,
             system: systemMessage?.content,
             messages: this.convertMessages(userMessages),
             tools: this.convertTools(params.tools),
@@ -263,7 +298,7 @@ export class AnthropicProvider implements LLMProvider {
           },
           { signal }
         ),
-      this.id
+      params
     )
 
     let content = ''
@@ -314,14 +349,16 @@ export class AnthropicProvider implements LLMProvider {
     }
   }
 
-  async listModels(): Promise<ProviderModelOption[]> {
+  async listModels(signal?: AbortSignal): Promise<ProviderModelOption[]> {
     const models: ProviderModelOption[] = []
     let afterId: string | undefined
 
     do {
       const params = new URLSearchParams({ limit: '100' })
       if (afterId) params.set('after_id', afterId)
-      const response = await fetch(`${this.baseUrl.replace(/\/+$/, '')}/v1/models?${params}`, {
+      const base = this.baseUrl.replace(/\/+$/, '')
+      const response = await fetch(`${base}${base.endsWith('/v1') ? '' : '/v1'}/models?${params}`, {
+        signal,
         headers: {
           'x-api-key': this.apiKey,
           'anthropic-version': '2023-06-01',
@@ -333,16 +370,18 @@ export class AnthropicProvider implements LLMProvider {
       }
 
       const payload = (await response.json()) as {
-        data?: Array<{ id: string; display_name?: string; max_tokens?: number }>
+        data?: Array<{ id: string; display_name?: string; max_tokens?: number; max_output_tokens?: number }>
         has_more?: boolean
         last_id?: string
       }
       for (const model of payload.data || []) {
+        const limit = [model.max_tokens, model.max_output_tokens].find(isOutputTokenLimit)
+        if (limit !== undefined) this.discoveredOutputLimits.set(model.id, limit)
         models.push({
           id: model.id,
           name: model.display_name || model.id,
-          ...(isOutputTokenLimit(model.max_tokens) ? {
-            capabilities: { ...inferModelCapabilities(this.type, model.id), source: 'declared', maxOutputTokens: model.max_tokens },
+          ...(limit !== undefined ? {
+            capabilities: { ...inferModelCapabilities(this.type, model.id), source: 'declared', maxOutputTokens: limit },
           } : {}),
         })
       }

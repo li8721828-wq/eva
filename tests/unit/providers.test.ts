@@ -431,7 +431,8 @@ describe('OpenAIProvider streaming tool calls', () => {
       chunks.push(chunk)
     }
 
-    expect(chunks).toEqual([
+    expect(chunks.filter(chunk => chunk.requestStatus).map(chunk => chunk.requestStatus?.state)).toEqual(['waiting', 'receiving', 'completed'])
+    expect(chunks.filter(chunk => !chunk.requestStatus)).toEqual([
       {
         content: '',
         finishReason: 'tool_calls',
@@ -472,7 +473,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       tools: [{ name: 'read_file', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }],
     })) chunks.push(chunk)
 
-    expect(chunks.at(-1)).toMatchObject({
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({
       finishReason: 'tool_calls',
       toolCalls: [{ id: 'call_stop', name: 'read_file', arguments: '{"path":"README.md"}' }],
     })
@@ -537,7 +538,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       chunks.push(chunk)
     }
 
-    expect(chunks.at(-1)).toMatchObject({
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({
       content: '',
       finishReason: 'tool_calls',
       toolCalls: [{
@@ -560,7 +561,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       tools: [{ name: 'execute_command', description: '', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } }],
     })) chunks.push(chunk)
     expect(chunks.some((chunk) => chunk.toolCalls?.length)).toBe(false)
-    expect(chunks.at(-1).toolCallParseFailure).toContain('requires structured')
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1).toolCallParseFailure).toContain('requires structured')
     expect(create.mock.calls[0][0]).not.toHaveProperty('nativeToolCallsOnly')
   })
 
@@ -598,7 +599,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       chunks.push(chunk)
     }
 
-    expect(chunks.at(-1)).toMatchObject({
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({
       finishReason: 'tool_calls',
       toolCalls: [{ name: 'execute_command', arguments: '{"command":"Get-PSDrive C"}' }],
     })
@@ -636,7 +637,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       }],
     })) chunks.push(chunk)
 
-    expect(chunks.at(-1)).toMatchObject({
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({
       finishReason: 'tool_calls',
       textToolCallEnvelope: true,
       toolCalls: [{ name: 'execute_command', arguments: '{"command":"netstat -ano | findstr \\"LISTENING\\"","timeout":30000}' }],
@@ -665,7 +666,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       tools: [{ name: 'read_file', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string' }, startLine: { type: 'number' }, endLine: { type: 'number' } }, required: ['path'] } }],
     })) chunks.push(chunk)
 
-    expect(chunks.at(-1)).toMatchObject({
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({
       content: '',
       finishReason: 'tool_calls',
       textToolCallEnvelope: true,
@@ -698,7 +699,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       tools: [{ name: 'spreadsheet', description: 'Workbook tool.', parameters: { type: 'object', properties: { action: { type: 'string' }, path: { type: 'string' } }, required: ['action', 'path'] } }],
     })) chunks.push(chunk)
 
-    expect(chunks.at(-1)).toMatchObject({
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({
       finishReason: 'tool_calls',
       textToolCallEnvelope: true,
       toolCalls: [{ name: 'spreadsheet', arguments: '{"action":"inspect","path":"workbook.xlsx"}' }],
@@ -727,7 +728,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       tools: [{ name: 'web_search', description: 'Search the web.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } }],
     })) chunks.push(chunk)
 
-    expect(chunks.at(-1)).toMatchObject({
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({
       finishReason: 'tool_calls',
       textToolCallEnvelope: true,
       toolCalls: [{ name: 'web_search', arguments: '{"query":"OpenRouter pricing"}' }],
@@ -748,7 +749,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       tools: [{ name: 'read_file', description: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }],
     })) chunks.push(chunk)
 
-    expect(chunks.at(-1)?.toolCalls?.[0]).toMatchObject({ name: 'read_file', arguments: JSON.stringify({ path: 'reports/a&b.xlsx' }) })
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)?.toolCalls?.[0]).toMatchObject({ name: 'read_file', arguments: JSON.stringify({ path: 'reports/a&b.xlsx' }) })
   })
 
   it('marks malformed DSML as a retryable parse failure instead of a final answer', async () => {
@@ -773,7 +774,7 @@ describe('OpenAIProvider streaming tool calls', () => {
       tools: [{ name: 'execute_command', description: 'Execute a command.', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } }],
     })) chunks.push(chunk)
 
-    expect(chunks.at(-1)).toMatchObject({ toolCallParseFailure: expect.any(String) })
+    expect(chunks.filter(chunk => !chunk.requestStatus).at(-1)).toMatchObject({ toolCallParseFailure: expect.any(String) })
   })
 
   it('does not convert legacy XML when it contains ordinary prose or an unavailable tool', async () => {
@@ -834,5 +835,63 @@ describe('OpenCode transport routing', () => {
     expect(resolveOpenCodeRoute('minimax-m3')).toBe('anthropic-messages')
     expect(resolveOpenCodeRoute('gpt-5.2-codex')).toBe('responses')
     expect(resolveOpenCodeRoute('gpt-5.2-codex', [{ id: 'gpt-5.2-codex', name: 'GPT', transport: 'chat-completions' }])).toBe('chat-completions')
+  })
+})
+
+
+describe('automatic output limits', () => {
+  it.each(['custom', 'openai'] as const)('omits output limits from real %s SDK requests while keeping explicit reasoning', async type => {
+    const model = type === 'custom' ? 'deepseek-flash' : 'gpt-5'
+    const provider = new OpenAIProvider('auto', 'Auto', type, { apiKey: 'fixture', models: [{ id: model, name: model, reasoningSelection: 'high' }] })
+    const bodies: any[] = []
+    ;(provider as any).client.fetch = vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body)
+      bodies.push(body)
+      return body.stream ? new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+        : new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }), { headers: { 'content-type': 'application/json' } })
+    })
+    const params = { model, messages: [{ role: 'user' as const, content: 'Continue.' }] }
+    for await (const _chunk of provider.chat(params)) { /* inspect the actual serialized payload below */ }
+    await provider.chatComplete(params)
+    expect(bodies).toHaveLength(2)
+    for (const body of bodies) {
+      expect(body).not.toHaveProperty('max_tokens')
+      expect(body).not.toHaveProperty('max_completion_tokens')
+      expect(body.reasoning_effort).toBe('high')
+    }
+  })
+  it('omits the Responses limit in auto mode and preserves an explicit budget', async () => {
+    const provider = new OpenCodeProvider('auto', 'Auto', { apiKey: 'fixture', models: [{ id: 'gpt-5', name: 'GPT', transport: 'responses' }] })
+    const create = vi.fn().mockResolvedValue({ output: [], output_text: 'ok', status: 'completed' })
+    ;(provider as any).client = { responses: { create } }
+    const params = { model: 'gpt-5', messages: [] }
+    await provider.chatComplete(params)
+    await provider.chatComplete({ ...params, maxTokens: 60_000 })
+    expect(create.mock.calls[0][0]).not.toHaveProperty('max_output_tokens')
+    expect(create.mock.calls[1][0].max_output_tokens).toBe(60_000)
+  })
+  it.each(['max_tokens', 'max_output_tokens'])('discovers the required Messages limit from %s once instead of inserting 4096', async field => {
+    const provider = new AnthropicProvider('auto', 'Auto', { apiKey: 'fixture' })
+    const create = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } })
+    ;(provider as any).client = { messages: { create } }
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'claude-model', [field]: 96_000 }] })))
+    try {
+      await provider.chatComplete({ model: 'claude-model', messages: [] })
+      await provider.chatComplete({ model: 'claude-model', messages: [] })
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(create.mock.calls.every(([body]) => body.max_tokens === 96_000)).toBe(true)
+    } finally { fetch.mockRestore() }
+  })
+  it('explains missing required Messages metadata and still accepts explicit budgets', async () => {
+    const provider = new AnthropicProvider('auto', 'Auto', { apiKey: 'fixture' })
+    const create = vi.fn().mockResolvedValue({ content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } })
+    ;(provider as any).client = { messages: { create } }
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ data: [{ id: 'claude-model' }] })))
+    try {
+      await expect(provider.chatComplete({ model: 'claude-model', messages: [] })).rejects.toThrow('明确填写输出预算')
+      expect(create).not.toHaveBeenCalled()
+      await provider.chatComplete({ model: 'claude-model', messages: [], maxTokens: 28_000 })
+      expect(create.mock.calls[0][0].max_tokens).toBe(28_000)
+    } finally { fetch.mockRestore() }
   })
 })

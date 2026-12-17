@@ -8,6 +8,32 @@ import { RuntimeRunStore } from '../../src/main/storage/runtime-run-store'
 import { AgentRunEventStore } from '../../src/main/storage/agent-run-event-store'
 
 describe('AgentOsScheduler', () => {
+  it('mirrors an admitted delivery as running rather than failed in its conversation', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'eva-delivery-state-'))
+    try {
+      const kernel = new RuntimeKernelStore(dir)
+      const statuses: string[] = []
+      const scheduler = new AgentOsScheduler(kernel, 1, undefined, { updateConversation: async (_id: string, update: any) => { statuses.push(update.executionStatus) } } as never)
+      await scheduler.scheduleTask({ conversationId: 'delivery-state', kind: 'delivery', runtimeKind: 'delivery', resourceKey: 'workspace-state', summary: '', run: async () => {
+        expect(statuses.at(-1)).toBe('running')
+        return { status: 'completed' }
+      } })
+      await vi.waitFor(() => expect(statuses.at(-1)).toBe('completed'))
+    } finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
+  it('does not admit a delivery cancelled while its durable queue descriptor is being saved', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'eva-delivery-admission-'))
+    try {
+      const kernel = new RuntimeKernelStore(dir), runs = new RuntimeRunStore(dir)
+      const scheduler = new AgentOsScheduler(kernel, 1, runs)
+      const controller = new AbortController(), execute = vi.fn()
+      const original = runs.save.bind(runs)
+      vi.spyOn(runs, 'save').mockImplementationOnce(async input => { await original(input); controller.abort() })
+      expect(await scheduler.scheduleTask({ conversationId: 'delivery', kind: 'delivery', runtimeKind: 'delivery', resourceKey: 'workspace', summary: 'delivery', signal: controller.signal, run: execute })).toBe(false)
+      expect(execute).not.toHaveBeenCalled()
+      expect((await kernel.snapshot()).processes[0].status).toBe('cancelled')
+    } finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
   it.each(['observation', 'action', 'missing'])('recovers interrupted work only with read-only execution evidence (%s)', async (effect) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eva-safe-recovery-'))
     try {

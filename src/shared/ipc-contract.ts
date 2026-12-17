@@ -1,8 +1,11 @@
+import type { DesktopBrowserAction, DesktopBrowserBounds } from './desktop-browser'
 import type { HistoryWindow, ConversationHistory } from './types/conversation'
 import { IPC } from './ipc-channels'
 import type { GeneratePurposeDraftInput, GeneratePurposeHandoffDraftInput, PurposeDraftAnalysis, PurposeHandoffDraft } from './types/purpose'
 import type { ContinuePurposeInput, CreatePurposeInput, Purpose, PurposeHandoffInput, PurposePreflight, PurposeRef, UpdatePurposeInput } from './types/purpose'
 import type { Conversation } from './types/conversation'
+import type { DeliveryHistoryPage, ComplexDeliveryDetail, ComplexDeliveryRun, ComplexDeliverySummary, CreateComplexDeliveryInput, SubmitComplexDeliveryInput, DeliveryAcceptanceInput,
+  DeliveryMergeInput, DeliveryMergeReceipt, RunDeliveryAnalysisInput } from './types/complex-delivery'
 import type { ProjectKnowledgeEntry, ProjectKnowledgeScope, ProjectKnowledgeStatus } from './types/project-knowledge'
 import type { LongTermMemory, LongTermMemoryScope, LongTermMemoryStatus, UpdateLongTermMemoryInput } from './types/long-term-memory'
 import type { TaskRunSnapshot } from './types/task'
@@ -12,9 +15,32 @@ import type { AcceptanceChange, ImplementRequirementInput, ImplementationHandoff
 
 /** Canonical argument/result contracts for high-risk renderer/main boundaries. */
 export interface IpcContract {
+  [IPC.DESKTOP_BROWSER_OPEN]: { args: [conversationId: string, url: string]; result: void }
+  [IPC.DESKTOP_BROWSER_BOUNDS]: { args: [conversationId: string | null, bounds: DesktopBrowserBounds | null]; result: void }
+  [IPC.DESKTOP_BROWSER_ACTION]: { args: [conversationId: string, action: DesktopBrowserAction]; result: void }
   [IPC.PURPOSE_DRAFT_GENERATE]: { args: [input: GeneratePurposeDraftInput]; result: PurposeDraftAnalysis }
   [IPC.PURPOSE_HANDOFF_DRAFT_GENERATE]: { args: [input: GeneratePurposeHandoffDraftInput]; result: PurposeHandoffDraft }
   [IPC.PURPOSE_DRAFT_CANCEL]: { args: [requestId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_LIST]: { args: [conversationId: string]; result: ComplexDeliverySummary[] }
+  [IPC.COMPLEX_DELIVERY_GET]: { args: [conversationId: string, runId: string]; result: ComplexDeliveryDetail | null }
+  [IPC.COMPLEX_DELIVERY_CREATE]: { args: [conversationId: string, input: CreateComplexDeliveryInput]; result: ComplexDeliveryRun }
+  [IPC.COMPLEX_DELIVERY_SUBMIT]: { args: [conversationId: string, input: SubmitComplexDeliveryInput]; result: ComplexDeliveryDetail }
+  [IPC.COMPLEX_DELIVERY_HISTORY]: { args: [conversationId: string, runId: string, attemptId?: string, before?: number]; result: DeliveryHistoryPage }
+  [IPC.COMPLEX_DELIVERY_CANCEL]: { args: [conversationId: string, runId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_ANALYZE]: { args: [conversationId: string, input: RunDeliveryAnalysisInput]; result: void }
+  [IPC.COMPLEX_DELIVERY_ADVANCE]: { args: [conversationId: string, input: RunDeliveryAnalysisInput]; result: void }
+  [IPC.COMPLEX_DELIVERY_STOP_ANALYSIS]: { args: [conversationId: string, runId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_DESIGN_SOLUTION]: { args: [conversationId: string, input: RunDeliveryAnalysisInput]; result: void }
+  [IPC.COMPLEX_DELIVERY_STOP_SOLUTION]: { args: [conversationId: string, runId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_PLAN]: { args: [conversationId: string, input: RunDeliveryAnalysisInput]; result: void }
+  [IPC.COMPLEX_DELIVERY_STOP_PLAN]: { args: [conversationId: string, runId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_DEFINE_TASKS]: { args: [conversationId: string, input: RunDeliveryAnalysisInput]; result: void }
+  [IPC.COMPLEX_DELIVERY_STOP_TASKS]: { args: [conversationId: string, runId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_EXECUTE]: { args: [conversationId: string, input: RunDeliveryAnalysisInput]; result: void }
+  [IPC.COMPLEX_DELIVERY_STOP_EXECUTION]: { args: [conversationId: string, runId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_ACCEPTANCE]: { args: [conversationId: string, input: DeliveryAcceptanceInput]; result: void }
+  [IPC.COMPLEX_DELIVERY_CHECK_INTEGRATION]: { args: [conversationId: string, runId: string, acceptanceId: string]; result: void }
+  [IPC.COMPLEX_DELIVERY_MERGE]: { args: [conversationId: string, input: DeliveryMergeInput]; result: DeliveryMergeReceipt }
   [IPC.PURPOSE_LIST]: { args: [workspaceId: string]; result: Purpose[] }
   [IPC.PURPOSE_CREATE]: { args: [workspaceId: string, input: CreatePurposeInput]; result: Purpose }
   [IPC.PURPOSE_UPDATE]: { args: [ref: PurposeRef, input: UpdatePurposeInput]; result: Purpose }

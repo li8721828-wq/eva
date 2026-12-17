@@ -14,7 +14,7 @@ type TaskKind = TaskQueueJob['kind']
 export interface AgentOsTaskInput {
   conversationId: string
   kind: TaskKind
-  runtimeKind: Extract<RuntimeProcessKind, 'goal' | 'team'>
+  runtimeKind: Extract<RuntimeProcessKind, 'goal' | 'team' | 'delivery'>
   agentId?: string
   workspaceId?: string
   resourceKey: string
@@ -22,8 +22,11 @@ export interface AgentOsTaskInput {
   maxAttempts?: number
   recoveryPayload?: RuntimeRunPayload
   idempotencyKey?: string
+  signal?: AbortSignal
   run: (attempt: number, runId: string) => Promise<TaskQueueResult>
   onUpdate?: (update: TaskQueueUpdate) => void | Promise<void>
+  /** Called after terminal durable mirrors and ownership cleanup have settled. */
+  onSettled?: (update: TaskQueueUpdate) => void | Promise<void>
 }
 
 export interface AgentOsInteractiveInput {
@@ -51,7 +54,7 @@ type RecoveryHandler = (run: RuntimeRunDescriptor, context: unknown) => Promise<
 export class AgentOsScheduler {
   private readonly taskQueue: TaskExecutionQueue
   private readonly interactiveRuns = activeRunRegistry.forKind<InteractiveRun>('scheduler-interactive')
-  private readonly taskProcesses = activeRunRegistry.forKind<{ processId: string; kind: Extract<RuntimeProcessKind, 'goal' | 'team'> }>('scheduler-task')
+  private readonly taskProcesses = activeRunRegistry.forKind<{ processId: string; kind: Extract<RuntimeProcessKind, 'goal' | 'team' | 'delivery'> }>('scheduler-task')
   private readonly childResources = new Map<string, string>()
   private readonly recoveryHandlers = new Map<RuntimeProcessKind, RecoveryHandler>()
   private readonly recoveringRuns = new Set<string>()
@@ -75,6 +78,7 @@ export class AgentOsScheduler {
   }
 
   async scheduleTask(input: AgentOsTaskInput): Promise<boolean> {
+    if (input.signal?.aborted) return false
     if (this.taskQueue.hasConversation(input.conversationId)) return false
     const idempotencyKey = input.idempotencyKey?.trim()
     if (idempotencyKey && this.activeIdempotencyKeys.has(idempotencyKey)) return false
@@ -90,11 +94,16 @@ export class AgentOsScheduler {
     })
     activeRunRegistry.set('scheduler-task', input.conversationId, { processId: process.id, kind: input.runtimeKind }, 'queued')
     try {
-      await this.persistRun(process, 'queued', 'auto-queued', input.recoveryPayload)
+      await this.persistRun(process, 'queued', input.runtimeKind === 'delivery' ? 'checkpointed-manual' : 'auto-queued', input.recoveryPayload)
     } catch (error) {
       this.taskProcesses.delete(input.conversationId)
       await this.transitionStores(process.id, 'failed', `Could not persist the queued Agent OS run: ${error instanceof Error ? error.message : String(error)}`)
       throw error
+    }
+    if (input.signal?.aborted) {
+      this.taskProcesses.delete(input.conversationId)
+      await this.transitionStores(process.id, 'cancelled', 'Cancelled before queue admission.')
+      return false
     }
 
     const accepted = this.taskQueue.enqueue({
@@ -103,6 +112,7 @@ export class AgentOsScheduler {
       resourceKey: input.resourceKey,
       maxAttempts: input.maxAttempts,
       run: async (attempt) => {
+        if (input.signal?.aborted) return { status: 'cancelled', retryable: false }
         let result: TaskQueueResult
         try { result = await input.run(attempt, process.id) }
         catch (error) { result = { status: 'failed', error: error instanceof Error ? error.message : String(error) } }
@@ -118,12 +128,16 @@ export class AgentOsScheduler {
         return result
       },
       onUpdate: async (update) => {
-        activeRunRegistry.transition('scheduler-task', input.conversationId, this.toRegistryStatus(update.state), this.detailForUpdate(update))
-        await input.onUpdate?.(update)
-        await this.transitionStores(process.id, this.toRuntimeStatus(update.state), this.detailForUpdate(update), update.metrics)
-        if (this.isTerminal(update.state) && this.taskProcesses.get(input.conversationId)?.processId === process.id) {
-          this.taskProcesses.delete(input.conversationId)
-          if (idempotencyKey) this.activeIdempotencyKeys.delete(idempotencyKey)
+        try {
+          activeRunRegistry.transition('scheduler-task', input.conversationId, this.toRegistryStatus(update.state), this.detailForUpdate(update))
+          await input.onUpdate?.(update)
+          await this.transitionStores(process.id, this.toRuntimeStatus(update.state), this.detailForUpdate(update), update.metrics)
+        } finally {
+          if (this.isTerminal(update.state) && this.taskProcesses.get(input.conversationId)?.processId === process.id) {
+            this.taskProcesses.delete(input.conversationId)
+            if (idempotencyKey) this.activeIdempotencyKeys.delete(idempotencyKey)
+          }
+          if (this.isTerminal(update.state)) await input.onSettled?.(update)
         }
       },
     })
@@ -185,9 +199,10 @@ export class AgentOsScheduler {
 
   async cancelTask(conversationId: string, kind?: TaskKind, detail = 'Stopped by the user.'): Promise<boolean> {
     const cancelled = this.taskQueue.cancel(conversationId, kind)
-    activeRunRegistry.transition('scheduler-task', conversationId, 'cancelling', detail)
+    const ownership = activeRunRegistry.list(conversationId).find(entry => entry.kind === 'scheduler-task')
+    if (ownership && !['completed', 'failed', 'cancelled'].includes(ownership.status)) activeRunRegistry.transition('scheduler-task', conversationId, 'cancelling', detail)
     const process = this.taskProcesses.get(conversationId)
-    const runtimeKind = kind === 'expert' ? 'team' : kind === 'goal' ? 'goal' : undefined
+    const runtimeKind = kind === 'expert' ? 'team' : kind === 'goal' ? 'goal' : kind === 'delivery' ? 'delivery' : undefined
     const processMatches = Boolean(process && (!runtimeKind || process.kind === runtimeKind))
     if (processMatches && process) {
       await this.transitionStores(process.processId, 'cancelled', detail)

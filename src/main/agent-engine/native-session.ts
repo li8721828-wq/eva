@@ -5,6 +5,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { writeJsonAtomicAsync } from '../storage/atomic-file'
 import type { ChatMessageInput } from '../../shared/types/provider'
 
+type NativeToolProfile = 'runtime-only-v1' | `harness-browser-v1:${string}`
+
 interface Cursor {
   version: 1
   generation: string
@@ -13,7 +15,7 @@ interface Cursor {
   /** Harness history must be queued after its protected system head. */
   harnessImportVersion?: number
   /** Tool catalogs from the former mixed runtime must not be resumed. */
-  toolProfile?: 'runtime-only-v1'
+  toolProfile?: NativeToolProfile | `${NativeToolProfile}:complex-delivery-v1`
 }
 const digest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -26,6 +28,7 @@ export async function prepareNativeSession(options: {
   workspacePath: string
   history: ChatMessageInput[]
   userMessageIds?: string[]
+  toolProfile?: Cursor['toolProfile']
 }): Promise<{
   directory?: string
   resume: boolean
@@ -64,15 +67,16 @@ export async function prepareNativeSession(options: {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
+  const toolProfile = options.toolProfile ?? 'runtime-only-v1'
   const resume = Boolean(
     previous?.ready &&
-    previous.toolProfile === 'runtime-only-v1' &&
+    previous.toolProfile === toolProfile &&
     (options.engine !== 'deepseek-harness' || previous.harnessImportVersion === 2) &&
     previous.users.length < users.length &&
     previous.users.every((value, i) => value === users[i]),
   )
   const generation = resume ? previous!.generation : randomUUID()
-  const cursor: Cursor = { version: 1, generation, users, ready: false, toolProfile: 'runtime-only-v1',
+  const cursor: Cursor = { version: 1, generation, users, ready: false, toolProfile,
     ...(options.engine === 'deepseek-harness' ? { harnessImportVersion: 2 } : {}) }
   await writeJsonAtomicAsync(cursorPath, cursor)
   let imported = options.history

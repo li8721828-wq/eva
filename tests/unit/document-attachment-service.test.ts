@@ -3,7 +3,7 @@ import os from 'os'
 import path from 'path'
 import JSZip from 'jszip'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildDocumentAttachmentContext } from '../../src/main/services/document-attachment-service'
+import { buildDocumentAttachmentContext, readDeliveryDocuments } from '../../src/main/services/document-attachment-service'
 
 const temporaryDirectories: string[] = []
 
@@ -12,6 +12,16 @@ afterEach(async () => {
 })
 
 describe('document attachment context', () => {
+  it('imports actual PDF text for delivery and rejects conversion notices as requirement evidence', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'eva-delivery-pdf-'))
+    temporaryDirectories.push(directory)
+    const pdfFile = path.join(directory, 'requirement.pdf')
+    await fs.copyFile(path.resolve('tests/fixtures/delivery-requirement.pdf'), pdfFile)
+    expect((await readDeliveryDocuments([{ path: pdfFile, name: 'requirement.pdf', size: 0, kind: 'file' }]))[0].text).toContain('Refund acceptance criterion')
+    const unknown = path.join(directory, 'requirement.unsupported')
+    await fs.writeFile(unknown, 'not readable')
+    await expect(readDeliveryDocuments([{ path: unknown, name: 'requirement.unsupported', size: 12, kind: 'file' }])).rejects.toThrow('无法完整读取')
+  })
   it('imports a long Word requirement in full while ordinary chat retains bounded excerpts', async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'eva-attachment-'))
     temporaryDirectories.push(directory)

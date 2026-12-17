@@ -168,7 +168,10 @@ async function parseFile(filePath: string): Promise<ParsedAttachment> {
       return { path: filePath, name, text: await fs.readFile(filePath, 'utf8') }
     }
     if (extension === '.pdf') {
-      const result = await pdf(await fs.readFile(filePath))
+      const bytes = await fs.readFile(filePath)
+      // PDF.js consumes plain typed arrays reliably across its worker/VM
+      // boundary. The pdf-parse v1 declaration exposes only the Buffer input.
+      const result = await pdf(Uint8Array.from(bytes) as unknown as Buffer)
       return { path: filePath, name, text: result.text }
     }
     if (extension === '.docx') {
@@ -246,4 +249,26 @@ export async function buildDocumentAttachmentContext(
 
   const truncated = !options.requireComplete && filePaths.length >= MAX_FILES ? `\nOnly the first ${MAX_FILES} files from the selected attachments were included.` : ''
   return `\n\n${sections.join('\n\n')}${truncated}`
+}
+
+/** Complete material import for delivery; conversion notices are not source text. */
+export async function readDeliveryDocuments(attachments: ChatDocumentAttachment[] = []): Promise<Array<{ name: string; text: string }>> {
+  const paths: string[] = []
+  for (const attachment of attachments) {
+    if (!attachment || typeof attachment.path !== 'string') throw new Error('Invalid delivery attachment.')
+    await collectFiles(attachment.path, paths, true)
+  }
+  const unique = [...new Set(paths)]
+  if (unique.length > MAX_FILES) throw new Error(`附件最多包含 ${MAX_FILES} 个文件。`)
+  let total = 0
+  const result: Array<{ name: string; text: string }> = []
+  for (const file of unique) {
+    if (path.extname(file).toLowerCase() === '.zip') throw new Error('请解压 ZIP 后选择需要的文件。')
+    const parsed = await parseFile(file)
+    if (!parsed.text?.trim()) throw new Error(`附件「${parsed.name}」无法完整读取：${parsed.issue || '未提取到正文，请提供可选中文字的文件。'}`)
+    total += parsed.text.length
+    if (total > MAX_REQUIREMENT_SOURCE_CHARS) throw new Error('附件正文合计超过 2,000,000 字符，请拆分后提交。')
+    result.push({ name: parsed.name, text: parsed.text })
+  }
+  return result
 }

@@ -8,6 +8,7 @@ export class ProviderError extends Error {
       | 'rate_limited'
       | 'timeout'
       | 'network'
+      | 'server_error'
       | 'invalid_request'
       | 'model_not_found'
       | 'unknown',
@@ -96,6 +97,9 @@ function classifyErrorCode(err: unknown, providerId: string): ProviderError {
   const status = readHttpStatus(err)
   const lowerMsg = `${message} ${causeMessage}`.toLowerCase()
 
+  if (status !== undefined && status >= 500) return new ProviderError(message, 'server_error', providerId, true)
+  if (status === 408) return new TimeoutError(message, providerId)
+
   if (status === 401 || status === 403 || lowerMsg.includes('auth') || lowerMsg.includes('api key')) {
     return new AuthenticationError(message, providerId)
   }
@@ -160,16 +164,24 @@ export interface RetryOptions {
   maxRetries: number
   baseDelayMs: number
   maxDelayMs: number
+  signal?: AbortSignal
+  onRetry?: (retry: { attempt: number; maxRetries: number; delayMs: number; code: string }) => void
 }
 
 const DEFAULT_RETRY_OPTIONS: RetryOptions = {
-  maxRetries: 3,
+  maxRetries: 2,
   baseDelayMs: 1000,
   maxDelayMs: 30000,
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return }
+    const finish = () => { signal?.removeEventListener('abort', abort); resolve() }
+    const timer = setTimeout(finish, ms)
+    const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(signal?.reason) }
+    signal?.addEventListener('abort', abort, { once: true })
+  })
 }
 
 /**
@@ -185,9 +197,11 @@ export async function withRetry<T>(
 
   let lastError: unknown
   for (let attempt = 0; attempt <= opts.maxRetries; attempt++) {
+    opts.signal?.throwIfAborted()
     try {
       return await fn()
     } catch (err) {
+      opts.signal?.throwIfAborted()
       lastError = err
       const providerErr = classifyError(err, providerId)
 
@@ -203,7 +217,8 @@ export async function withRetry<T>(
         delay = Math.min(opts.baseDelayMs * Math.pow(2, attempt), opts.maxDelayMs)
       }
 
-      await sleep(delay)
+      opts.onRetry?.({ attempt: attempt + 1, maxRetries: opts.maxRetries, delayMs: delay, code: providerErr.code })
+      await sleep(delay, opts.signal)
     }
   }
 

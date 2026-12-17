@@ -1,3 +1,4 @@
+import type { DesktopBrowserAction, DesktopBrowserBounds, DesktopBrowserState } from '../shared/desktop-browser'
 import type { HistoryWindow, ConversationHistory } from '../shared/types/conversation'
 import { contextBridge, ipcRenderer, IpcRendererEvent, webUtils } from 'electron'
 import { IPC } from '../shared/ipc-channels'
@@ -31,6 +32,8 @@ import type { SkillInventory, SkillRootKind } from '../shared/types/skill'
 import type { PersonalPreference, PersonalPreferenceImportOptions, PersonalPreferenceImportResult, PersonalPreferenceSettings } from '../shared/types/personal-preferences'
 import type { ContractArgs, ContractChannel, ContractResult } from '../shared/ipc-contract'
 import type { PurposeAPI } from '../shared/types/purpose'
+import type { ComplexDeliveryDetail, ComplexDeliveryRun, ComplexDeliverySummary, CreateComplexDeliveryInput, SubmitComplexDeliveryInput, DeliveryAcceptanceInput,
+  DeliveryMergeInput, DeliveryMergeReceipt, RunDeliveryAnalysisInput } from '../shared/types/complex-delivery'
 
 // GoalEvent type - defined locally to avoid importing from main process
 type GoalEvent = unknown
@@ -56,6 +59,28 @@ function invokeContract<K extends ContractChannel>(channel: K, ...args: Contract
 }
 
 export interface EvaAPI {
+  complexDelivery: {
+    cancel(conversationId: string, runId: string): Promise<void>
+    history(conversationId: string, runId: string, attemptId?: string, before?: number): Promise<import('../shared/types/complex-delivery').DeliveryHistoryPage>
+    list(conversationId: string): Promise<ComplexDeliverySummary[]>
+    get(conversationId: string, runId: string): Promise<ComplexDeliveryDetail | null>
+    create(conversationId: string, input: CreateComplexDeliveryInput): Promise<ComplexDeliveryRun>
+    submit(conversationId: string, input: SubmitComplexDeliveryInput): Promise<ComplexDeliveryDetail>
+    analyze(conversationId: string, input: RunDeliveryAnalysisInput): Promise<void>
+    advance(conversationId: string, input: RunDeliveryAnalysisInput): Promise<void>
+    stopAnalysis(conversationId: string, runId: string): Promise<void>
+    designSolution(conversationId: string, input: RunDeliveryAnalysisInput): Promise<void>
+    stopSolution(conversationId: string, runId: string): Promise<void>
+    planDelivery(conversationId: string, input: RunDeliveryAnalysisInput): Promise<void>
+    stopPlan(conversationId: string, runId: string): Promise<void>
+    defineTasks(conversationId: string, input: RunDeliveryAnalysisInput): Promise<void>
+    stopTasks(conversationId: string, runId: string): Promise<void>
+    executeDelivery(conversationId: string, input: RunDeliveryAnalysisInput): Promise<void>
+    stopDeliveryExecution(conversationId: string, runId: string): Promise<void>
+    submitAcceptance(conversationId: string, input: DeliveryAcceptanceInput): Promise<void>
+    checkIntegration(conversationId: string, runId: string, acceptanceId: string): Promise<void>
+    merge(conversationId: string, input: DeliveryMergeInput): Promise<DeliveryMergeReceipt>
+  }
   purpose: PurposeAPI
   windowControls: {
     minimize(): Promise<void>
@@ -70,7 +95,7 @@ export interface EvaAPI {
     create(data: Partial<Conversation>): Promise<Conversation>
     delete(id: string): Promise<void>
     load(id: string, window?: HistoryWindow): Promise<ConversationHistory>
-    update(id: string, data: Partial<Pick<Conversation, 'title' | 'titleSource' | 'agentId' | 'archived' | 'permissionLevel' | 'fileAccessGrants' | 'multiDimensionalIndexEnabled' | 'symposium' | 'executionStatusAcknowledgedAt'>>): Promise<void>
+    update(id: string, data: Partial<Pick<Conversation, 'title' | 'titleSource' | 'agentId' | 'archived' | 'permissionLevel' | 'fileAccessGrants' | 'harnessBrowserAccess' | 'multiDimensionalIndexEnabled' | 'symposium' | 'executionStatusAcknowledgedAt'>>): Promise<void>
     updateMessage(conversationId: string, messageId: string, data: Partial<Pick<ChatMessage, 'favorited'>>): Promise<void>
     deleteMessagesFrom(conversationId: string, messageId: string): Promise<void>
     continueFromHandoff(conversationId: string): Promise<Conversation>
@@ -143,7 +168,13 @@ export interface EvaAPI {
     getPath(file: File): string
   }
 
-  // 终端
+  // 桌面浏览器
+  desktopBrowser: {
+    open(conversationId: string, url: string): Promise<void>
+    bounds(conversationId: string | null, bounds: DesktopBrowserBounds | null): Promise<void>
+    action(conversationId: string, action: DesktopBrowserAction): Promise<void>
+    onChanged(callback: EventCallback<DesktopBrowserState>): Unsubscribe
+  }
   terminal: {
     create(id: string, cwd: string): Promise<void>
     write(id: string, data: string): Promise<void>
@@ -334,6 +365,28 @@ export interface EvaAPI {
 }
 
 const evaAPI: EvaAPI = {
+  complexDelivery: {
+    cancel: (conversationId, runId) => invokeContract(IPC.COMPLEX_DELIVERY_CANCEL, conversationId, runId),
+    history: (conversationId, runId, attemptId, before) => invokeContract(IPC.COMPLEX_DELIVERY_HISTORY, conversationId, runId, attemptId, before),
+    list: (conversationId) => invokeContract(IPC.COMPLEX_DELIVERY_LIST, conversationId),
+    get: (conversationId, runId) => invokeContract(IPC.COMPLEX_DELIVERY_GET, conversationId, runId),
+    create: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_CREATE, conversationId, input),
+    submit: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_SUBMIT, conversationId, input),
+    analyze: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_ANALYZE, conversationId, input),
+    advance: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_ADVANCE, conversationId, input),
+    stopAnalysis: (conversationId, runId) => invokeContract(IPC.COMPLEX_DELIVERY_STOP_ANALYSIS, conversationId, runId),
+    designSolution: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_DESIGN_SOLUTION, conversationId, input),
+    stopSolution: (conversationId, runId) => invokeContract(IPC.COMPLEX_DELIVERY_STOP_SOLUTION, conversationId, runId),
+    planDelivery: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_PLAN, conversationId, input),
+    stopPlan: (conversationId, runId) => invokeContract(IPC.COMPLEX_DELIVERY_STOP_PLAN, conversationId, runId),
+    defineTasks: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_DEFINE_TASKS, conversationId, input),
+    stopTasks: (conversationId, runId) => invokeContract(IPC.COMPLEX_DELIVERY_STOP_TASKS, conversationId, runId),
+    executeDelivery: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_EXECUTE, conversationId, input),
+    stopDeliveryExecution: (conversationId, runId) => invokeContract(IPC.COMPLEX_DELIVERY_STOP_EXECUTION, conversationId, runId),
+    submitAcceptance: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_ACCEPTANCE, conversationId, input),
+    checkIntegration: (conversationId, runId, acceptanceId) => invokeContract(IPC.COMPLEX_DELIVERY_CHECK_INTEGRATION, conversationId, runId, acceptanceId),
+    merge: (conversationId, input) => invokeContract(IPC.COMPLEX_DELIVERY_MERGE, conversationId, input),
+  },
   purpose: {
     generateDraft: (input) => invokeContract(IPC.PURPOSE_DRAFT_GENERATE, input),
     generateHandoffDraft: (input) => invokeContract(IPC.PURPOSE_HANDOFF_DRAFT_GENERATE, input),
@@ -463,7 +516,13 @@ const evaAPI: EvaAPI = {
     getPath: (file) => webUtils.getPathForFile(file),
   },
 
-  // 终端
+  // 桌面浏览器
+  desktopBrowser: {
+    open: (conversationId, url) => invokeContract(IPC.DESKTOP_BROWSER_OPEN, conversationId, url),
+    bounds: (conversationId, bounds) => invokeContract(IPC.DESKTOP_BROWSER_BOUNDS, conversationId, bounds),
+    action: (conversationId, action) => invokeContract(IPC.DESKTOP_BROWSER_ACTION, conversationId, action),
+    onChanged: (callback) => onStream(IPC.DESKTOP_BROWSER_CHANGED, callback),
+  },
   terminal: {
     create: (id, cwd) => ipcRenderer.invoke(IPC.TERMINAL_CREATE, id, cwd),
     write: (id, data) => {

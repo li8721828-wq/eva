@@ -4,7 +4,7 @@ import type { ChatChunk, ChatMessageInput, ChatParams, ModelTransport, ToolDefin
 import type { LLMProvider, ProviderCreateOptions } from './base-provider'
 import { AnthropicProvider } from './anthropic'
 import { OpenAIProvider } from './openai'
-import { withRetry } from './errors'
+import { ProviderRequest, requestStream, MODEL_COMPLETE_TIMEOUT_MS } from './request-lifecycle'
 import { reasoningCapabilityForModel, reasoningRequest, selectedReasoning } from '../../shared/model-reasoning'
 
 type OpenCodeRoute = ModelTransport
@@ -92,6 +92,7 @@ export class OpenCodeProvider implements LLMProvider {
     this.chatProvider = new OpenAIProvider(id, name, 'custom', { ...options, baseUrl: this.baseUrl })
     this.messagesProvider = new AnthropicProvider(id, name, { ...options, baseUrl: this.baseUrl })
     this.client = new OpenAI({
+      maxRetries: 0, timeout: MODEL_COMPLETE_TIMEOUT_MS,
       apiKey: options.apiKey,
       baseURL: this.baseUrl,
       dangerouslyAllowBrowser: true,
@@ -130,22 +131,23 @@ export class OpenCodeProvider implements LLMProvider {
       yield* this.messagesProvider.chat(routedParams, signal)
       return
     }
-    yield* this.chatResponses(routedParams, signal)
+    yield* requestStream(this.id, routedParams, signal, request => this.chatResponses(routedParams, request))
   }
 
-  private async *chatResponses(params: ChatParams, signal?: AbortSignal): AsyncIterable<ChatChunk> {
-    const stream = await withRetry(() => this.client.responses.create({
+  private async *chatResponses(params: ChatParams, request: ProviderRequest): AsyncIterable<ChatChunk> {
+    const signal = request.signal
+    const stream = await request.retry(() => this.client.responses.create({
       model: params.model || this.options.defaultModel || 'gpt-4o',
       input: toResponseInput(params.messages) as any,
       tools: toResponseTools(params.tools) as any,
       stream: true,
       ...(reasoningCapabilityForModel('custom', params.model, this.options.models)?.mode === 'openai-effort' ? {} : { temperature: params.temperature }),
-      max_output_tokens: params.maxTokens,
+      ...(params.maxTokens !== undefined ? { max_output_tokens: params.maxTokens } : {}),
       ...(params.reasoning?.effort ? { reasoning: { effort: params.reasoning.effort } } : {}),
-    } as any, { signal }), this.id)
+    } as any, { signal }), params)
 
     const functionCalls = new Map<string, { id: string; name: string; outputIndex: number }>()
-    for await (const event of stream as any) {
+    for await (const event of request.read(stream as unknown as AsyncIterable<any>, event => Boolean(event.delta || event.arguments || event.type === 'response.completed'))) {
       if (event.type === 'response.output_text.delta') {
         yield { content: event.delta || '' }
       } else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') {
@@ -177,14 +179,21 @@ export class OpenCodeProvider implements LLMProvider {
     const routedParams = { ...params, model: upstreamModelId(params.model) }
     if (route === 'chat-completions') return this.chatProvider.chatComplete(routedParams, signal)
     if (route === 'anthropic-messages') return this.messagesProvider.chatComplete(routedParams, signal)
-    const response: any = await withRetry(() => this.client.responses.create({
+    const request = new ProviderRequest(this.id, signal, false)
+    try { return await this.completeResponses(routedParams, request) }
+    finally { request.dispose() }
+  }
+
+  private async completeResponses(routedParams: ChatParams, request: ProviderRequest): ReturnType<LLMProvider['chatComplete']> {
+    const signal = request.signal
+    const response: any = await request.retry(() => this.client.responses.create({
       model: routedParams.model || this.options.defaultModel || 'gpt-4o',
       input: toResponseInput(routedParams.messages) as any,
       tools: toResponseTools(routedParams.tools) as any,
       ...(reasoningCapabilityForModel('custom', routedParams.model, this.options.models)?.mode === 'openai-effort' ? {} : { temperature: routedParams.temperature }),
-      max_output_tokens: routedParams.maxTokens,
+      ...(routedParams.maxTokens !== undefined ? { max_output_tokens: routedParams.maxTokens } : {}),
       ...(routedParams.reasoning?.effort ? { reasoning: { effort: routedParams.reasoning.effort } } : {}),
-    } as any, { signal }), this.id)
+    } as any, { signal }), routedParams)
     const toolCalls = (response.output || []).filter((item: any) => item.type === 'function_call').map((item: any) => ({
       id: item.call_id,
       name: item.name,

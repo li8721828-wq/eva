@@ -60,6 +60,15 @@ describe('workspace UI preferences', () => {
     expect(useAppStore.getState()).toMatchObject({ workspaceExpanded: false, rightPanelWidth: 520, taskNoteHeight: 680 })
     expect(setConfig).not.toHaveBeenCalled()
   })
+
+  it('opens and refreshes an explicitly selected delivery without persisting layout or selection', () => {
+    useAppStore.getState().openDeliveryWorkflow('chat-a', 'run-a')
+    const first = useAppStore.getState().deliveryNavigation!
+    expect(useAppStore.getState()).toMatchObject({ rightPanelVisible: true, terminalVisible: false, rightPanelTab: 'workflow', deliveryNavigation: { conversationId: 'chat-a', runId: 'run-a' } })
+    useAppStore.getState().openDeliveryWorkflow('chat-a', 'run-a')
+    expect(useAppStore.getState().deliveryNavigation!.revision).toBe(first.revision + 1)
+    expect(setConfig).not.toHaveBeenCalled()
+  })
   it('leaves the expanded workspace when closing it or opening a terminal', () => {
     useAppStore.getState().openPurposeWorkspace()
     useAppStore.getState().setRightPanelVisible(false)

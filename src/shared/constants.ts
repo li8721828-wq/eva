@@ -2,7 +2,7 @@ import type { AgentConfig, AgentRole } from './types/agent'
 import type { ModelInfo } from './types/provider'
 
 export const APP_NAME = 'Eva'
-export const APP_VERSION = '0.1.241'
+export const APP_VERSION = '0.1.267'
 
 export const DEFAULT_MAX_ITERATIONS = 100
 export const DEFAULT_TEMPERATURE = 0.7
@@ -29,10 +29,11 @@ export function getModelContextWindowTokens(modelId: string): number {
  * Keep room for the configured generation and a small protocol margin so an
  * input request cannot consume the provider's entire context window.
  */
-export function getModelInputBudgetTokens(modelId: string, contextWindowTokens?: number, outputTokens = DEFAULT_MAX_TOKENS): number {
+export function getModelInputBudgetTokens(modelId: string, contextWindowTokens?: number, outputTokens?: number): number {
   return Math.max(
-    DEFAULT_MAX_TOKENS,
-    (contextWindowTokens ?? getModelContextWindowTokens(modelId)) - outputTokens - CONTEXT_SAFETY_RESERVE_TOKENS
+    1,
+    // This reserve only estimates input room; it is never sent as max_tokens.
+    (contextWindowTokens ?? getModelContextWindowTokens(modelId)) - (outputTokens ?? DEFAULT_MAX_TOKENS) - CONTEXT_SAFETY_RESERVE_TOKENS
   )
 }
 

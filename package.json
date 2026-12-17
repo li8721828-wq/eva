@@ -1,6 +1,6 @@
 {
   "name": "eva",
-  "version": "0.1.241",
+  "version": "0.1.267",
   "description": "Eva - AI Coding Agent Desktop Client",
   "main": "./out/main/index.js",
   "scripts": {
@@ -18,6 +18,7 @@
     "verify:execution-engines": "node scripts/verify-execution-engines.mjs",
     "verify:ipc-boundary": "node scripts/check-ipc-boundary.mjs",
     "verify:ui": "node scripts/verify-ui.mjs",
+    "verify:harness-browser": "node scripts/verify-harness-browser.mjs",
     "test:watch": "vitest",
     "build:rust": "napi build --platform --release --strip --cargo-cwd crates/eva-sandbox --js-package-name eva_sandbox --js index.cjs --dts index.d.ts native",
     "build:rust:debug": "napi build --platform --cargo-cwd crates/eva-sandbox --js-package-name eva_sandbox --js index.cjs --dts index.d.ts native",
