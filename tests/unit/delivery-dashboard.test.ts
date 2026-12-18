@@ -32,6 +32,32 @@ function fixture(status: ComplexDeliveryDetail['status'] = 'executing-delivery')
 }
 
 describe('delivery dashboard derives real nodes and upcoming tasks', () => {
+  it('adds contract gates only to new records and prioritizes normalization before a dirty baseline', () => {
+    const run = fixture('awaiting-analysis')
+    expect(deliveryDashboard(run).nodes).toHaveLength(9)
+    run.source.confirmed = undefined
+    run.source.preflight = { fingerprint: hash, capturedAt: 1, files: [{ path: 'pending.ts', status: ' M' }] }
+    run.contract = { version: 1, phase: 'normalization', state: 'awaiting-answers', answers: [] }
+    const dashboard = deliveryDashboard(run)
+    expect(dashboard.nodes.map(node => node.id)).toEqual(['normalization', 'source', 'analysis', 'solution', 'specification', 'dsl', 'plan', 'tasks', 'execution', 'formal', 'acceptance', 'integration', 'merge'])
+    expect(dashboard.current.id).toBe('normalization')
+    expect(dashboard.waitReason).toBe('contract')
+    expect(dashboard.nodes.find(node => node.id === 'formal')?.state).toBe('pending')
+  })
+  it('keeps stale formal evidence out of completed nodes until the host supplies current acceptance', () => {
+    const run = fixture('execution-passed')
+    run.contract = { version: 1, phase: 'formal', state: 'blocked', answers: [],
+      requirement: { id: 'requirement', sha256: hash, basisSha256: hash, review: { verdict: 'pass', summary: '受控夹具' }, data: { template: 'software', chapters: [], rules: [], acceptance: [], questions: [] } },
+      confirmedRequirement: { id: 'requirement', sha256: hash },
+      specification: { id: 'specification', sha256: hash, basisSha256: hash, review: { verdict: 'pass', summary: '受控夹具' }, data: { overview: '受控夹具', items: [] } },
+      dsl: { id: 'dsl', sha256: hash, basisSha256: hash, review: { verdict: 'pass', summary: '受控夹具' }, data: { version: 1, declarations: [], outsideDsl: [], formalProperties: [] } },
+      formal: { id: 'formal', sha256: hash, basisSha256: hash, status: 'satisfied', properties: [] } }
+    expect(deliveryDashboard(run).current).toMatchObject({ id: 'formal', state: 'blocked' })
+    run.manualAcceptance = { basis: { id: 'execution', sha256: hash, patchSha256: hash, formalSha256: hash }, scenarios: [], verification: run.execution!.candidates[0].executionResult!.verification! }
+    run.contract.state = 'completed'
+    expect(deliveryDashboard(run).nodes.find(node => node.id === 'formal')?.state).toBe('completed')
+    expect(deliveryDashboard(run).current.id).toBe('acceptance')
+  })
   it('distinguishes user gates from handoff and filters stale or stopped live activity', () => {
     const run = fixture('tasks-passed')
     expect(deliveryDashboard(run).waitReason).toBe('execution')

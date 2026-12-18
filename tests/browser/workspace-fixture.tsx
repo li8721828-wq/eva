@@ -172,6 +172,21 @@ const api: Record<string, unknown> = {
     },
     advance: async (conversationId: string, input: RunDeliveryAnalysisInput) => {
       const run = deliveries.get(input.runId)!
+      if (input.contractAction && run.contract) {
+        testWindow.fixtureContractAction = input.contractAction
+        const contract = structuredClone(run.contract)
+        if (input.contractAction.kind === 'answer') {
+          contract.requirement!.data.questions = []
+          contract.requirement!.id = 'requirement-v2'
+          contract.requirement!.sha256 = 'b'.repeat(64)
+          contract.state = 'awaiting-confirmation'
+        } else if (input.contractAction.kind === 'publish') {
+          contract.confirmedRequirement = { id: contract.requirement!.id, sha256: contract.requirement!.sha256 }
+          contract.state = 'completed'
+        }
+        deliveries.set(run.id, { ...run, contract })
+        return
+      }
       testWindow.fixtureDeliverySource = { conversationId, input }
       deliveries.set(run.id, { ...run, status: 'analyzing', advancing: true, source: { ...run.source, confirmed: input.sourceChoice?.mode === 'worktree' ? 'worktree' : 'commit' } })
     },
@@ -297,6 +312,42 @@ const api: Record<string, unknown> = {
   git: { status: async () => ({ isRepository: true, currentBranch: 'feature/refund', branches: [{ name: 'feature/refund' }], dirty: false }) },
 }
 testWindow.eva = api
+testWindow.startContractFixture = async () => {
+  const delivery = api.complexDelivery as { create(id: string, input: CreateComplexDeliveryInput): Promise<ComplexDeliveryDetail> }
+  const run = await delivery.create(conversation.id, { requestId: 'contract-demo', title: '需求标准化回归', requirement: '原始需求：取消后不能重复执行' })
+  run.contract = { version: 1, phase: 'normalization', state: 'awaiting-answers', answers: [], requirement: {
+    id: 'requirement-v1', sha256: 'a'.repeat(64), basisSha256: 'c'.repeat(64), review: { verdict: 'pass', summary: '已复核缺口' },
+    data: { template: 'software', chapters: Array.from({ length: 9 }, (_, index) => ({ number: index + 1, text: '当前章节的原文与待确认规则' })),
+      rules: [{ id: 'BR-01', text: '取消后不重复执行', origin: 'input-stated', citations: [{ materialId: 'input', start: 0, end: 10 }] }],
+      acceptance: [{ id: 'AC-01', ruleIds: ['BR-01'], kind: 'normal', scenario: '正常执行', preconditions: '未取消', input: '开始', expected: '执行一次', verification: '实际调用' }],
+      questions: [{ id: 'Q-01', title: '取消后重试是否拒绝？', impact: '避免重复执行', blocking: true, severity: 'high', ruleIds: ['BR-01'], options: [{ id: 'A', text: '取消后保持拒绝' }, { id: 'B', text: '需要重新申请' }] }],
+    },
+  } }
+  deliveries.set(run.id, run)
+  useAppStore.getState().openDeliveryWorkflow(conversation.id, run.id)
+  testWindow.showBundledFormalFixture = () => {
+    const current = deliveries.get(run.id)!
+    deliveries.set(run.id, { ...current, status: 'execution-passed', contract: { ...current.contract!, phase: 'formal', state: 'blocked', error: '演示验证结果待重试' } })
+  }
+  testWindow.showAssuranceChangesFixture = () => {
+    const current = deliveries.get(run.id)!, contract = structuredClone(current.contract!)
+    contract.version = 2; contract.phase = 'normalization'; contract.state = 'awaiting-confirmation'; contract.confirmedRequirement = undefined
+    contract.requirement!.id = 'assurance-revision'; contract.requirement!.data.questions = []
+    contract.requirement!.changes = [{ key: 'rule:BR-01', kind: 'rule', id: 'BR-01', operation: 'modified', before: '取消后保持原状态', after: '取消后保持拒绝并保留历史', answerIds: [] }]
+    contract.requirement!.data.verificationPolicy = [{ acceptanceId: 'AC-01', formal: 'optional', rationale: '可选性质由用户确认未证明项' }]
+    deliveries.set(run.id, { ...current, status: 'awaiting-analysis', contract })
+  }
+  testWindow.showPartialAcceptanceFixture = () => {
+    const current = deliveries.get(run.id)!, contract = structuredClone(current.contract!), hash = 'd'.repeat(64)
+    contract.phase = 'formal'; contract.state = 'completed'; contract.confirmedRequirement = { id: contract.requirement!.id, sha256: contract.requirement!.sha256 }
+    contract.formal = { id: 'formal-partial', sha256: hash, basisSha256: hash, status: 'partial', properties: [], obligations: [{ acceptanceId: 'AC-01', policy: 'optional', status: 'unproved' }] }
+    deliveries.set(run.id, { ...current, status: 'execution-passed', contract, execution: deliveryRecord('execution', true), executionDocument: '# 执行记录', manualAcceptance: {
+      basis: { id: 'assurance-execution', sha256: hash, patchSha256: hash, formalSha256: hash },
+      scenarios: [{ id: 'AC-01', title: '取消后不重复执行', details: '独立测试实际通过，可选形式化性质未证明' }],
+      verification: { status: 'passed', command: 'node --test', snapshot: hash, output: '真实测试夹具通过' },
+    } })
+  }
+}
 testWindow.startFixtureChatDelivery = async () => {
   const delivery = api.complexDelivery as { create(id: string, input: CreateComplexDeliveryInput): Promise<ComplexDeliveryDetail> }
   const run = await delivery.create(conversation.id, { requestId: 'chat-delivery', title: '退款回调幂等', requirement: '同一笔退款的并发回调只记一笔流水。' })

@@ -1,0 +1,11 @@
+{
+  "version": "4.28.0",
+  "release": "https://github.com/leanprover/lean4/releases/tag/v4.28.0",
+  "assets": {
+    "win32-x64": { "name": "lean-4.28.0-windows.zip", "sha256": "faa0a8213ec81035d1ff3745d6d28e55b9d80de63fb9cd33380cd51b23cfc1aa" },
+    "linux-x64": { "name": "lean-4.28.0-linux.zip", "sha256": "b02b74bb23e93e5b05f03f51ad06274814337d107718a02b6f89dc4db1387416" },
+    "linux-arm64": { "name": "lean-4.28.0-linux_aarch64.zip", "sha256": "c608141afb645c7faa3845cc5dc503890ae329a82359f9bf37358d1fab499f81" },
+    "darwin-x64": { "name": "lean-4.28.0-darwin.zip", "sha256": "47010e6040ab2441dc96c1d9a3aca1721576fdbe4da566d938b29a26502fd378" },
+    "darwin-arm64": { "name": "lean-4.28.0-darwin_aarch64.zip", "sha256": "d63a34d12978b035f871c8448d7243eb16711b8f5b27d7e9b093a210c1117e8d" }
+  }
+}

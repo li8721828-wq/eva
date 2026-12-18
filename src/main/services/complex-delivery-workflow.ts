@@ -1,4 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import type { NormalizedRequirement } from '../../shared/types/delivery-contract'
+import { checkpointContractHash, contractBasis, readContractPublication, writeContractPublication } from './delivery-contract-store'
+import { assertRequirementReady, requirementMarkdown } from './delivery-contract-schema'
+import { generateDeliveryContract } from './delivery-contract-agents'
+import { assertFormalEvidence, runDeliveryFormal } from './delivery-formal-runner'
+import { requirementChanges } from './delivery-requirement-changes'
+import { acceptanceSuiteFor, assertAcceptanceEvidence } from './delivery-acceptance-suite'
 import { deliveryIntakeHash } from './delivery-material-types'
 import type { AgentOsScheduler } from './agent-os-scheduler'
 import { activeRunRegistry } from './run-registry'
@@ -11,6 +18,7 @@ import { DELIVERY_CHECKPOINTS, deliveryCheckpointForStatus, isDeliveryCheckpoint
 import type { ComplexDeliveryDetail, ComplexDeliveryRun, ComplexDeliveryStatus, DeliveryCheckpoint, DeliveryCheckpointCandidate, DeliveryCheckpointRecord,
   DeliveryAcceptanceBasis, DeliveryAcceptanceDecision, DeliveryAcceptanceInput, DeliveryDocumentRef, DeliveryPlanOutline, DeliveryTaskOutline,
   DeliveryAgentActivity, DeliveryMergeInput, DeliveryMergeReceipt, DeliveryVerificationRecipe, RunDeliveryAnalysisInput, SubmitComplexDeliveryInput } from '../../shared/types/complex-delivery'
+import type { ComplexDeliveryStore } from '../storage/complex-delivery-store'
 import type { ApplicationServices } from './application-services'
 import { DeliverySource } from './delivery-source'
 import { DeliveryCheckpointAgents, deliveryAcceptanceScenarios, legacyAcceptanceIds } from './delivery-checkpoint-agents'
@@ -62,6 +70,7 @@ interface ActiveCheckpoint {
   queued?: boolean
   attemptId?: string
   finishedExecution?: boolean
+  suppressFollowup?: boolean
 }
 
 export async function complexDeliveryScope(storage: ApplicationServices['storage'], conversationId: string) {
@@ -82,12 +91,13 @@ function sameDocument(left: DeliveryDocumentRef | undefined, right: DeliveryDocu
 }
 
 function sameAcceptanceBasis(left: DeliveryAcceptanceBasis | undefined, right: DeliveryAcceptanceBasis): boolean {
-  return sameDocument(left, right) && left?.patchSha256 === right.patchSha256
+  return sameDocument(left, right) && left?.patchSha256 === right.patchSha256 && left?.formalSha256 === right.formalSha256
 }
 
 function coversAcceptance(value: unknown, required: string[]): value is string[] {
   return Array.isArray(value) && required.length > 0 && value.length === required.length && required.every(id => value.includes(id))
 }
+function coversExact(value: string[], expected: string[]) { return Array.isArray(value) && value.length === expected.length && new Set(value).size === value.length && expected.every(id => value.includes(id)) }
 
 function hasExecutionApproval(run: ComplexDeliveryRun, candidate: DeliveryCheckpointCandidate, ids: string[]) {
   const result = candidate.executionResult
@@ -129,16 +139,21 @@ export class ComplexDeliveryWorkflowService {
   private readonly submissions = new Map<string, Promise<ComplexDeliveryDetail>>()
   private readonly active = new Map<string, ActiveCheckpoint>()
   private readonly finalizing = new Set<string>()
-  private readonly finalOperations = new Map<string, { conversationId: string; controller: AbortController; done: Promise<void>; stage: 'acceptance' | 'integration' | 'merge'; queued?: boolean }>()
+  private readonly finalOperations = new Map<string, { conversationId?: string; controller: AbortController; done: Promise<void>; stage: 'acceptance' | 'integration' | 'merge' | 'contract'; queued?: boolean; attemptId?: string }>()
+  private cancellationSequence = 0
+  private readonly conversationCancellations = new Map<string, number>()
+  private readonly runCancellations = new Map<string, number>()
   private readonly automatic = new Map<string, { stopped: boolean; conversationId?: string }>()
 
   private readonly conversationHandles = new Map<string, { abort: () => void }>()
   constructor(private readonly services: Pick<ApplicationServices, 'storage' | 'providerRegistry'> & { scheduler?: AgentOsScheduler }) {}
 
   async cancelConversation(conversationId: string, reason = '会话操作已停止此流程。'): Promise<void> {
+    this.conversationCancellations.set(conversationId, ++this.cancellationSequence)
     for (const automatic of this.automatic.values()) if (automatic.conversationId === conversationId) automatic.stopped = true
     const running = [...this.active.entries()].filter(([, active]) => active.conversationId === conversationId)
     for (const [key, active] of running) {
+      active.suppressFollowup = true
       const automatic = this.automatic.get(key)
       if (automatic) automatic.stopped = true
       if (!active.finishedExecution) active.controller.abort(new Error(reason))
@@ -178,8 +193,9 @@ export class ComplexDeliveryWorkflowService {
   async history(workspaceId: string, runId: string, attemptId?: string, before?: number) {
     const run = await this.store.get(workspaceId, runId)
     if (!run) throw new Error('Delivery not found.')
-    const activeId = this.active.get(this.key(workspaceId, runId))?.attemptId
-    return this.store.history(run).page(attemptId, before, activeId ? [activeId] : [])
+    const key = this.key(workspaceId, runId)
+    const activeIds = [this.active.get(key)?.attemptId, this.finalOperations.get(key)?.attemptId].filter((id): id is string => Boolean(id))
+    return this.store.history(run).page(attemptId, before, activeIds)
   }
 
   private get store() { return this.services.storage.complexDeliveries }
@@ -234,8 +250,13 @@ export class ComplexDeliveryWorkflowService {
         }[input.language]
         await conversations.addMessage(conversationId, { id: receiptId, role: 'assistant', content: receipt, timestamp: Date.now() })
       }
-      if (run.status === 'awaiting-analysis' && !(run.source.preflight?.files.length && !run.source.confirmed) && !this.isAdvancing(scope.workspaceId, run.id)) {
-        await this.advance(scope.workspaceId, { runId: run.id, language: input.language })
+      if (run.status === 'awaiting-analysis' && (run.contract || !(run.source.preflight?.files.length && !run.source.confirmed)) && !this.isAdvancing(scope.workspaceId, run.id)) {
+        if (run.contract) {
+          if (run.contract.state === 'pending' && !this.finalizing.has(key)) {
+            void this.runContract(scope.workspaceId, { runId: run.id, language: input.language }, 'normalization')
+              .catch(error => console.error('Requirement normalization could not finish:', error))
+          }
+        } else await this.advance(scope.workspaceId, { runId: run.id, language: input.language })
       }
       const detail = await this.detail(scope.workspaceId, run.id)
       if (!detail) throw new Error('The delivery could not be found after submission.')
@@ -256,6 +277,10 @@ export class ComplexDeliveryWorkflowService {
     const operation = this.finalOperations.get(this.key(workspaceId, runId))
     detail.queued = active?.queued ?? operation?.queued
     detail.finalizing = operation?.stage
+    if (run.contract) {
+      detail.contract = { ...run.contract }
+      if (detail.contract.state === 'running' && !operation) detail.contract.state = 'interrupted'
+    }
     if (mergeRecord) await this.addMergeDetail(run, mergeRecord, detail)
     const current = deliveryCheckpointForStatus(run.status)
     const live = isDeliveryCheckpointActive(detail.status)
@@ -264,7 +289,7 @@ export class ComplexDeliveryWorkflowService {
     for (const stage of [...earlierStages(current), current]) {
       const checkpoint = run[stage]
       const candidate = checkpoint?.candidates.at(-1)
-      if (candidate && candidate.materialsSha256 !== run.intakeSha256) {
+      if (candidate && (candidate.materialsSha256 !== run.intakeSha256 || candidate.contractSha256 !== checkpointContractHash(run, stage))) {
         if (!live) detail.status = STATES[stage].blocked
         detail[stage] = { ...checkpoint!, error: '需求材料版本已变化，请从需求分析重新开始。' }
         return detail
@@ -335,7 +360,9 @@ export class ComplexDeliveryWorkflowService {
       throw new Error('The approved execution is missing current verification or acceptance evidence.')
     }
     const artifact = await this.store.readExecutionPatch(run, candidate.id, result.patchSha256)
-    const basis = { id: candidate.id, sha256: candidate.sha256, patchSha256: result.patchSha256 }
+    await assertAcceptanceEvidence(this.store, run, result.verification, result.recipe!, result.patchSha256)
+    const formalSha256 = await assertFormalEvidence(this.store, run)
+    const basis = { id: candidate.id, sha256: candidate.sha256, patchSha256: result.patchSha256, ...(formalSha256 ? { formalSha256 } : {}) }
     const latestDecision = run.acceptanceDecisions?.at(-1)
     const decision = sameAcceptanceBasis(latestDecision?.basis, basis) ? latestDecision : undefined
     return { basis, scenarios, decision, artifact, result, tasks: tasks.tasks?.tasks ?? [], verification: result.verification }
@@ -356,12 +383,16 @@ export class ComplexDeliveryWorkflowService {
         if (!target || target !== check.targetCommit) detail.integrationCheck = { ...check, status: 'stale' }
       }
     } catch (error) {
-      detail.status = 'execution-blocked'
-      detail.execution = { ...run.execution!, error: deliveryIntegrationError(error) }
+      if (run.contract) {
+        detail.contract = { ...run.contract, phase: 'formal', state: 'blocked', error: deliveryIntegrationError(error) }
+      } else {
+        detail.status = 'execution-blocked'
+        detail.execution = { ...run.execution!, error: deliveryIntegrationError(error) }
+      }
     }
   }
 
-  private async finalize<T>(workspaceId: string, runId: string, work: (run: ComplexDeliveryRun, signal: AbortSignal) => Promise<T>, stage: 'acceptance' | 'integration' | 'merge' = 'acceptance'): Promise<T> {
+  private async finalize<T>(workspaceId: string, runId: string, work: (run: ComplexDeliveryRun, signal: AbortSignal) => Promise<T>, stage: 'acceptance' | 'integration' | 'merge' | 'contract' = 'acceptance'): Promise<T> {
     if (typeof runId !== 'string') throw new Error('Invalid delivery identifier.')
     const key = this.key(workspaceId, runId)
     const existing = this.active.get(key)
@@ -375,27 +406,32 @@ export class ComplexDeliveryWorkflowService {
     let finish!: () => void
     let sourceId: string | undefined
     let attempt: DeliveryAttempt | undefined
-    let history: ReturnType<typeof this.store.history> | undefined
+    let history: ReturnType<ComplexDeliveryStore['history']> | undefined
     let operationError: unknown
     let operationRun: ComplexDeliveryRun | undefined
     let workStopped = false
     const controller = new AbortController()
     const signal = controller.signal
+    const cancellationSequence = this.cancellationSequence
+    this.finalOperations.set(key, { controller, stage, done: new Promise<void>(resolve => { finish = resolve }) })
     try {
       const run = await this.store.get(workspaceId, runId)
       if (!run) throw new Error('Complex delivery not found in this project.')
-      await this.store.materials(run)
+      if ((this.conversationCancellations.get(run.sourceConversationId) ?? 0) > cancellationSequence) controller.abort(new Error('会话已停止此流程。'))
+      signal.throwIfAborted()
       operationRun = run
       sourceId = run.sourceConversationId
-      if ([...this.active.values()].some(item => item.conversationId === sourceId) || [...this.finalOperations.values()].some(item => item.conversationId === sourceId)) throw new Error('This chat already has a running delivery operation.')
+      this.finalOperations.get(key)!.conversationId = sourceId
+      if ([...this.active.values()].some(item => item.conversationId === sourceId) || [...this.finalOperations.entries()].some(([otherKey, item]) => otherKey !== key && item.conversationId === sourceId)) throw new Error('This chat already has a running delivery operation.')
       this.ownConversation(sourceId)
-      this.finalOperations.set(key, { conversationId: sourceId, controller, stage, done: new Promise<void>(resolve => { finish = resolve }) })
+      await this.store.materials(run)
       history = this.store.history(run)
       attempt = await history.begin({ checkpoint: stage })
+      this.finalOperations.get(key)!.attemptId = attempt.id
       signal.throwIfAborted()
       let result!: T, executed = false, failure: unknown
       const execute = async () => {
-        const workSignal = AbortSignal.any([signal, AbortSignal.timeout((stage === 'merge' ? 3 : 6) * 60_000)])
+        const workSignal = AbortSignal.any([signal, AbortSignal.timeout((stage === 'contract' ? 20 : stage === 'merge' ? 3 : 6) * 60_000)])
         const operation = this.finalOperations.get(key)
         if (operation) operation.queued = false
         executed = true
@@ -433,6 +469,11 @@ export class ComplexDeliveryWorkflowService {
           attempt.error = redactSensitiveText(operationRun.integrationCheck.error, 500)
           if (!signal.aborted && !workStopped) attempt.status = 'failed'
         }
+        if (stage === 'contract' && operationRun?.contract) {
+          attempt.summary = `${operationRun.contract.phase}: ${operationRun.contract.state}`
+          attempt.error = operationRun.contract.error
+          if (['blocked', 'failed'].includes(operationRun.contract.state)) attempt.status = 'failed'
+        }
         if (stage === 'merge' && operationRun?.mergeRecord?.mergedAt) {
           attempt.status = 'completed'
           attempt.summary = `merge ${operationRun.mergeRecord.mergeCommit}`
@@ -455,7 +496,9 @@ export class ComplexDeliveryWorkflowService {
       if (request?.outcome === 'accepted') {
         const required = review.scenarios.map(item => item.id)
         if (!coversAcceptance(request.confirmedIds, required)) throw new Error('Confirm each approved acceptance scenario.')
-        decision.verdict = { outcome: 'accepted', confirmedIds: required }
+        const unproved = run.contract?.formal?.obligations?.filter(item => item.policy === 'optional' && item.status === 'unproved').map(item => item.acceptanceId) ?? []
+        if (!coversExact(request.acknowledgedUnprovedIds ?? [], unproved)) throw new Error('请明确确认仍未证明的可选性质，不能将部分完成视为全部证明通过。')
+        decision.verdict = { outcome: 'accepted', confirmedIds: required, ...(unproved.length ? { acknowledgedUnprovedIds: unproved } : {}) }
       } else {
         if (!request || (request.outcome !== 'implementation' && request.outcome !== 'business')
           || typeof request.reason !== 'string' || !request.reason.trim() || request.reason.length > 12_000) {
@@ -469,7 +512,14 @@ export class ComplexDeliveryWorkflowService {
         } else {
           const analysis = ensureCheckpoint(run, 'analysis')
           analysis.decisions.push({ candidateId: review.basis.id, text: reason, from: 'execution' })
-          run.status = 'analysis-needs-changes'
+          if (run.contract) {
+            run.contract.answers.push({ id: randomUUID(), questionId: 'revision', text: reason, candidate: run.contract.confirmedRequirement!, scope: { ruleIds: run.contract.requirement!.data.rules.map(item => item.id), acceptanceIds: run.contract.requirement!.data.acceptance.map(item => item.id) } })
+            run.contract.confirmedRequirement = undefined
+            run.contract.specification = undefined; run.contract.dsl = undefined; run.contract.formal = undefined
+            run.contract.acceptanceSuite = undefined
+            run.contract.phase = 'normalization'; run.contract.state = 'pending'; run.contract.error = undefined
+            run.status = 'awaiting-analysis'
+          } else run.status = 'analysis-needs-changes'
         }
       }
       const history = run.acceptanceDecisions ??= []
@@ -513,7 +563,12 @@ export class ComplexDeliveryWorkflowService {
       run.integrationCheck = check
       await this.store.saveCheckpoint(run)
       try {
-        run.integrationCheck = await checkDeliveryIntegration(run.source, check, approved.result, approved.artifact.patch, recipe, signal)
+        run.integrationCheck = await checkDeliveryIntegration(run.source, check, approved.result, approved.artifact.patch, recipe, signal, run.contract ? async (tree, treeHash, targetCommit) =>
+          runDeliveryFormal(this.store, run, run.contract!.dsl!.data, signal, { tree, treeHash, targetCommit }) : undefined,
+          await acceptanceSuiteFor(this.store, run, recipe))
+        const unresolved = run.integrationCheck.formalReport?.obligations?.filter(item => item.policy === 'optional' && item.status === 'unproved').map(item => item.acceptanceId) ?? []
+        const acknowledged = approved.decision?.verdict.outcome === 'accepted' ? approved.decision.verdict.acknowledgedUnprovedIds ?? [] : []
+        if (unresolved.some(id => !acknowledged.includes(id))) run.integrationCheck = { ...run.integrationCheck, status: 'blocked', error: '最终代码树出现尚未确认的未证明性质，请修复接入或重新核对验收。' }
         await this.approvedExecution(run)
       } catch (error) {
         run.integrationCheck = { ...check, status: signal.aborted ? 'interrupted' : 'blocked', error: deliveryIntegrationError(error) }
@@ -542,6 +597,13 @@ export class ComplexDeliveryWorkflowService {
       if (await deliveryTargetCommit(run.source, check.branch, signal) !== check.targetCommit) {
         throw new Error('The target branch changed. Run the pre-merge check again.')
       }
+      await assertAcceptanceEvidence(this.store, run, check.verification!, approved.result.recipe!, check.appliedPatchSha256)
+      if (run.contract) {
+        if (!check.formalReport || !check.appliedTree) throw new Error('最终集成代码树缺少形式化验证证据。')
+        await assertFormalEvidence(this.store, run, check.formalReport, { tree: check.appliedTree, targetCommit: check.targetCommit })
+        const acknowledged = approved.decision?.verdict.outcome === 'accepted' ? approved.decision.verdict.acknowledgedUnprovedIds ?? [] : []
+        if (check.formalReport.obligations?.some(item => item.policy === 'optional' && item.status === 'unproved' && !acknowledged.includes(item.acceptanceId))) throw new Error('最终代码树含有未经人工确认的未证明性质。')
+      }
       const saved = run.mergeRecord
       const recovery = Boolean(saved && matches(saved) && sameAcceptanceBasis(saved.basis, approved.basis))
       let record: DeliveryMergeReceipt
@@ -549,12 +611,13 @@ export class ComplexDeliveryWorkflowService {
         record = saved
       } else {
         record = await prepareDeliveryMerge(run.source, { acceptanceId: check.acceptanceId, basis: approved.basis, branch: check.branch,
-          targetCommit: check.targetCommit, appliedPatchSha256: check.appliedPatchSha256, verification: check.verification, requestedAt: Date.now() },
+          targetCommit: check.targetCommit, appliedPatchSha256: check.appliedPatchSha256, verification: check.verification, formalSha256: check.formalSha256, requestedAt: Date.now() },
         approved.artifact.patch, check.appliedTree, signal)
         run.mergeRecord = record
         await this.store.saveCheckpoint(run)
       }
       await this.acceptedPatch(run, input.acceptanceId)
+      if (run.contract && check.formalReport && check.appliedTree) await assertFormalEvidence(this.store, run, check.formalReport, { tree: check.appliedTree, targetCommit: check.targetCommit })
       await publishDeliveryMerge(run.source, record, recovery, signal).catch(async error => {
         if (!await deliveryMergeReached(run.source, record, AbortSignal.timeout(8000))) throw error
       })
@@ -568,6 +631,7 @@ export class ComplexDeliveryWorkflowService {
     if (typeof runId !== 'string') return
     const current = this.active.get(this.key(workspaceId, runId))
     if (current?.stage === stage) {
+      current.suppressFollowup = true
       const automation = this.automatic.get(this.key(workspaceId, runId))
       if (automation) automation.stopped = true
       current.controller.abort(new Error('用户停止了此流程。'))
@@ -577,10 +641,12 @@ export class ComplexDeliveryWorkflowService {
 
   async cancelRun(workspaceId: string, runId: string): Promise<void> {
     const key = this.key(workspaceId, runId)
+    this.runCancellations.set(key, ++this.cancellationSequence)
     const active = this.active.get(key)
     const operation = this.finalOperations.get(key)
     const automatic = this.automatic.get(key)
     if (automatic) automatic.stopped = true
+    if (active) active.suppressFollowup = true
     if (active && !active.finishedExecution) active.controller.abort(new Error('用户停止了此流程。'))
     operation?.controller.abort(new Error('用户停止了此流程。'))
     const id = active?.conversationId ?? operation?.conversationId
@@ -588,7 +654,165 @@ export class ComplexDeliveryWorkflowService {
     await Promise.allSettled([active?.done, operation?.done])
   }
 
+  private async contractContext(run: ComplexDeliveryRun, implementation = false) {
+    if (!run.contract) return {}
+    const contract = run.contract
+    const ref = contract.requirement
+    if (!ref || contract.confirmedRequirement?.id !== ref.id || contract.confirmedRequirement.sha256 !== ref.sha256) {
+      throw new Error('请先在流程中完成需求标准化、澄清并确认发布。')
+    }
+    const requirement = await readContractPublication(this.store, run, ref, contractBasis(run, 'normalization'))
+    assertRequirementReady(requirement)
+    const normalizedRequirement = requirementMarkdown(requirement)
+    if (!implementation) return { confirmedRequirement: requirement, normalizedRequirement }
+    const specification = await readContractPublication(this.store, run, contract.specification, contractBasis(run, 'specification'))
+    const businessDsl = await readContractPublication(this.store, run, contract.dsl, contractBasis(run, 'dsl'))
+    return { confirmedRequirement: requirement, normalizedRequirement, specification, businessDsl }
+  }
+
+  private async runContract(workspaceId: string, input: RunDeliveryAnalysisInput, phase: 'normalization' | 'specification' | 'dsl' | 'acceptance-tests' | 'formal') {
+    await this.finalize(workspaceId, input.runId, async (run, signal) => {
+      const contract = run.contract
+      if (!contract) throw new Error('历史流程保留原有协议，请为新需求创建新流程。')
+      if (run.mergeRecord) throw new Error('已合并流程不能修改需求或证明。')
+      const action = input.contractAction
+        if (action && !['answer', 'publish', 'retry', 'formal', 'revise', 'repair-formal'].includes(action.kind)) throw new Error('Unknown contract action.')
+      contract.error = undefined
+        if (action?.kind === 'repair-formal') {
+          const report = contract.formal, candidate = run.execution?.candidates.at(-1), result = candidate?.executionResult
+          if (run.status !== 'execution-passed' || !candidate || !result || !report || !['blocked', 'partial'].includes(report.status)
+            || action.basis.id !== report.id || action.basis.sha256 !== report.sha256 || report.basisSha256 !== contractBasis(run, 'formal')) throw new Error('形式化结果已变化，请重新读取当前修复依据。')
+          await this.contractContext(run, true)
+          await this.store.readExecutionPatch(run, candidate.id, result.patchSha256)
+          ;(run.acceptanceDecisions ??= []).push({ id: randomUUID(), decidedAt: Date.now(), basis: { id: candidate.id, sha256: candidate.sha256, patchSha256: result.patchSha256, formalSha256: report.sha256 },
+            verdict: { outcome: 'implementation', reason: `根据形式化/业务接入结果返回执行修复：${report.error ?? report.properties.filter(item => item.status !== 'proved').map(item => `${item.id}: ${item.detail}`).join('; ')}`.slice(0, 12000) } })
+          run.status = 'execution-needs-changes'; run.integrationCheck = undefined; run.execution!.progress = undefined
+          contract.formal = undefined; contract.phase = 'dsl'; contract.state = 'completed'
+          await this.store.saveCheckpoint(run)
+          return
+        }
+      if (action?.kind === 'revise') {
+        const published = contract.confirmedRequirement
+        if (!published || action.basis?.id !== published.id || action.basis.sha256 !== published.sha256 || typeof action.text !== 'string' || !action.text.trim() || action.text.length > 12000) throw new Error('请基于当前发布需求提交明确的补充或修订。')
+        await this.contractContext(run)
+        contract.answers.push({ id: randomUUID(), questionId: 'revision', text: action.text.trim(), candidate: action.basis, scope: { ruleIds: contract.requirement!.data.rules.map(item => item.id), acceptanceIds: contract.requirement!.data.acceptance.map(item => item.id) } })
+        contract.confirmedRequirement = undefined
+        contract.specification = undefined; contract.dsl = undefined; contract.formal = undefined
+        contract.acceptanceSuite = undefined
+        run.status = 'awaiting-analysis'; run.integrationCheck = undefined
+        phase = 'normalization'
+      }
+      if (action?.kind === 'answer' || action?.kind === 'publish') {
+        const current = contract.requirement
+        if (!current || action.basis?.id !== current.id || action.basis.sha256 !== current.sha256) throw new Error('需求版本已变化，请重新读取当前问题。')
+        const requirement = await readContractPublication(this.store, run, current, contractBasis(run, 'normalization'), action.kind === 'answer')
+        if (contract.confirmedRequirement) throw new Error('已发布需求不能被旧回答覆盖。请创建需求修订。')
+        if (action.kind === 'publish') {
+          assertRequirementReady(requirement)
+          if (contract.version === 2 && !coversExact(action.reviewedChangeKeys ?? [], current.changes?.map(change => change.key) ?? [])) throw new Error('请逐项核对本轮规则、验收和验证策略的变更后再发布。')
+          contract.confirmedRequirement = { id: current.id, sha256: current.sha256 }
+          contract.state = 'completed'
+          await this.store.saveCheckpoint(run)
+          return
+        }
+        const pending = requirement.questions.slice().sort((a, b) => Number(b.blocking) - Number(a.blocking)).slice(0, 3)
+        if (!Array.isArray(action.answers) || !action.answers.length || action.answers.length > 3
+          || new Set(action.answers.map(answer => answer.questionId)).size !== action.answers.length) throw new Error('每轮提交一至三个不同问题的回答。')
+        for (const answer of action.answers) {
+          if (!pending.some(question => question.id === answer.questionId) || typeof answer.text !== 'string' || !answer.text.trim() || answer.text.length > 12000) throw new Error('请回答当前批次的问题，业务决定不能为空。')
+          if (pending.find(question => question.id === answer.questionId)?.blocking && /^(按默认|默认|先出终稿|随便|use defaults?|finalize|default)[。.!！]?$/i.test(answer.text.trim())) throw new Error('阻断业务规则不能按未说明的默认值确认，请选择明确选项或填写具体规则。')
+        }
+        contract.answers.push(...action.answers.map(answer => {
+          const ruleIds = pending.find(question => question.id === answer.questionId)!.ruleIds
+          return { id: randomUUID(), questionId: answer.questionId, text: answer.text.trim(), candidate: action.basis,
+            scope: { ruleIds, acceptanceIds: requirement.acceptance.filter(item => item.ruleIds.some(id => ruleIds.includes(id))).map(item => item.id) } }
+        }))
+        contract.specification = undefined; contract.dsl = undefined; contract.formal = undefined
+        contract.acceptanceSuite = undefined
+      }
+      if (phase !== 'normalization') await this.contractContext(run, phase === 'formal')
+      if (phase === 'specification' || phase === 'dsl') {
+        if (run.status !== 'solution-passed') throw new Error('先通过技术方案复核，再发布 Spec 和 DSL。')
+        await this.approvedUpstream(run, 'plan')
+      }
+      if (phase === 'formal' && run.status !== 'execution-passed') throw new Error('请先完成项目测试和执行复核。')
+      if (phase === 'acceptance-tests') {
+        if (!input.verification) throw new Error('先选择项目测试入口，再冻结独立验收用例。')
+        await this.approvedUpstream(run, 'execution')
+      }
+      if (phase === 'normalization' && contract.confirmedRequirement) throw new Error('已发布需求请通过补充或修订入口重新标准化。')
+      contract.phase = phase; contract.state = 'running'
+      await this.store.saveCheckpoint(run)
+      try {
+        if (phase === 'formal') {
+          contract.formal = await runDeliveryFormal(this.store, run, contract.dsl!.data, signal)
+          contract.state = contract.formal.status === 'blocked' ? 'blocked' : 'completed'
+          contract.error = contract.formal.error
+        } else {
+          const { config } = this.services.storage
+          const model = config.getActiveModel(), provider = this.services.providerRegistry.get(config.get('activeProviderId'))
+          if (!model || !provider) throw new Error('请选择可用的模型连接。')
+          const capabilities = this.services.providerRegistry.getModelCapabilities(provider.id, model) ?? inferModelCapabilities(provider.type, model)
+          const outputBudget = resolveModelOutputBudget(capabilities, undefined, false)
+          const materials = await this.store.materials(run)
+          if (materials?.images.length && !supportsImageInput(capabilities)) throw new Error('当前模型无法读取此需求的图片材料。')
+          const source = new DeliverySource(run.source, signal, phase === 'normalization')
+          if (phase !== 'normalization') await source.ready()
+          const agents = new DeliveryCheckpointAgents(provider, model, getModelInputBudgetTokens(model, capabilities.contextWindowTokens, outputBudget),
+            outputBudget, source, signal, input.language, undefined, undefined, materials)
+          const upstream = phase === 'normalization' ? {} : { approved: await this.approvedUpstream(run, phase === 'acceptance-tests' ? 'execution' : 'plan'), specification: contract.specification?.data }
+          const subject = phase === 'acceptance-tests' ? input.verification : undefined
+          const basis = contractBasis(run, phase, subject)
+          const outcome = await generateDeliveryContract(agents, run, phase, materials, upstream, input.verification)
+          signal.throwIfAborted()
+          if (contractBasis(run, phase, subject) !== basis) throw new Error('验证过程中输入版本发生变化。')
+          const changes = phase === 'normalization' && contract.version === 2 ? requirementChanges(contract.requirement?.data, outcome.data as NormalizedRequirement, contract.answers, contract.requirement?.answerIds) : undefined
+          const publication = await writeContractPublication(this.store, run, basis, outcome.data, outcome.review, changes)
+          if (phase === 'normalization') contract.requirement = publication as typeof contract.requirement
+          else if (phase === 'specification') contract.specification = publication as typeof contract.specification
+          else if (phase === 'acceptance-tests') contract.acceptanceSuite = publication as typeof contract.acceptanceSuite
+          else contract.dsl = publication as typeof contract.dsl
+          contract.state = outcome.review.verdict !== 'pass' ? 'blocked' : phase === 'normalization'
+            ? (publication.data as NormalizedRequirement).questions.length ? 'awaiting-answers' : 'awaiting-confirmation' : 'completed'
+          if (outcome.review.verdict !== 'pass') contract.error = outcome.review.summary
+        }
+        await this.store.saveCheckpoint(run)
+      } catch (error) {
+        contract.state = signal.aborted ? 'stopped' : 'failed'
+        contract.error = deliveryIntegrationError(error)
+        await this.store.saveCheckpoint(run)
+        throw error
+      }
+    }, 'contract')
+  }
+
   async advance(workspaceId: string, input: RunDeliveryAnalysisInput): Promise<void> {
+    const currentRun = await this.store.get(workspaceId, input.runId)
+    if (currentRun?.contract) {
+      const contract = currentRun.contract
+      if (input.decision) {
+        const stage = deliveryCheckpointForStatus(currentRun.status)
+        const candidate = currentRun[stage]?.candidates.at(-1)
+        if (!currentRun.status.endsWith('-needs-decision') || candidate?.id !== input.decision.candidateId || !contract.confirmedRequirement) throw new Error('业务决定不再匹配当前候选。')
+        await this.runContract(workspaceId, { runId: input.runId, language: input.language, contractAction: { kind: 'revise', basis: contract.confirmedRequirement, text: input.decision.text } }, 'normalization')
+        return
+      }
+      if (input.contractAction || !contract.confirmedRequirement) {
+        if (!input.contractAction && ['awaiting-answers', 'awaiting-confirmation'].includes(contract.state)) return
+        if (!input.contractAction && this.finalizing.has(this.key(workspaceId, input.runId))) return
+        await this.runContract(workspaceId, input, input.contractAction?.kind === 'formal' || currentRun.status === 'execution-passed' ? 'formal' : contract.confirmedRequirement ? contract.phase : 'normalization')
+        if (input.contractAction?.kind !== 'publish') return
+      }
+      const refreshed = (await this.store.get(workspaceId, input.runId))!
+      if (refreshed.status === 'solution-passed' && (!refreshed.contract!.specification || refreshed.contract!.specification.review.verdict !== 'pass')) {
+        await this.runContract(workspaceId, input, 'specification')
+      }
+      const specRun = (await this.store.get(workspaceId, input.runId))!
+      if (specRun.status === 'solution-passed' && specRun.contract!.specification?.review.verdict === 'pass'
+        && (!specRun.contract!.dsl || specRun.contract!.dsl.review.verdict !== 'pass')) await this.runContract(workspaceId, input, 'dsl')
+      if (specRun.status === 'execution-passed') { await this.runContract(workspaceId, input, 'formal'); return }
+    }
+
     if (!input || typeof input.runId !== 'string') throw new Error('Invalid delivery request.')
     const key = this.key(workspaceId, input.runId)
     if (this.automatic.has(key) || this.active.has(key)) throw new Error('This delivery is already running a checkpoint.')
@@ -616,7 +840,20 @@ export class ComplexDeliveryWorkflowService {
           if (automation.stopped || !saved) return
           const following = { 'analysis-passed': 'solution', 'solution-passed': 'plan', 'plan-passed': 'tasks' } as const
           const stage = saved.status in following ? following[saved.status as keyof typeof following] : undefined
-          if (!stage) return
+          if (!stage) {
+            if (saved.contract && saved.status === 'execution-passed') await this.runContract(workspaceId, { runId: input.runId, language: input.language }, 'formal')
+            return
+          }
+          if (saved.contract && stage === 'plan') {
+            await this.runContract(workspaceId, { runId: input.runId, language: input.language }, 'specification')
+            if (automation.stopped) return
+            const contracted = await this.store.get(workspaceId, input.runId)
+            if (contracted?.contract?.specification?.review.verdict !== 'pass') return
+            await this.runContract(workspaceId, { runId: input.runId, language: input.language }, 'dsl')
+            if (automation.stopped) return
+            const dsl = await this.store.get(workspaceId, input.runId)
+            if (dsl?.contract?.dsl?.review.verdict !== 'pass') return
+          }
           await this.start(workspaceId, { runId: input.runId, language: input.language }, stage)
           await this.active.get(key)?.done
         }
@@ -636,8 +873,21 @@ export class ComplexDeliveryWorkflowService {
     if (!input || typeof input.runId !== 'string' || !['zh', 'en', 'ja'].includes(input.language)) throw new Error('Invalid delivery checkpoint request.')
     if (stage === 'execution') validateDeliveryVerification(input.verification)
     const key = this.key(workspaceId, input.runId)
+    const startingSequence = this.cancellationSequence
+    let startingConversationId: string | undefined
     if (this.finalizing.has(key)) throw new Error('This delivery already has an operation in progress.')
     const existing = this.active.get(key)
+    if (stage === 'execution' && !existing) {
+      const run = await this.store.get(workspaceId, input.runId)
+      startingConversationId = run?.sourceConversationId
+      if (run?.contract?.version === 2) {
+        await this.contractContext(run, true)
+        input = { ...input, verification: input.verification ?? run.execution?.candidates.at(-1)?.executionResult?.recipe }
+        if (!input.verification) throw new Error('先选择项目测试入口。')
+        if (!run.contract.acceptanceSuite || run.contract.acceptanceSuite.basisSha256 !== contractBasis(run, 'acceptance-tests', input.verification)) await this.runContract(workspaceId, input, 'acceptance-tests')
+        await acceptanceSuiteFor(this.store, (await this.store.get(workspaceId, input.runId))!, input.verification)
+      }
+    }
     if (existing) {
       await existing.ready
       const saved = await this.store.get(workspaceId, input.runId)
@@ -648,6 +898,8 @@ export class ComplexDeliveryWorkflowService {
       if (input.decision || input.verification || existing.stage !== stage) throw new Error('This delivery is already running a checkpoint.')
       return
     }
+    if ((this.runCancellations.get(key) ?? 0) > startingSequence || (startingConversationId && (this.conversationCancellations.get(startingConversationId) ?? 0) > startingSequence)
+      || this.automatic.get(key)?.stopped) throw new Error('流程已停止，未启动代码实现。')
     const controller = new AbortController()
     const signal = controller.signal
     const active: ActiveCheckpoint = { controller, stage, ready: undefined! }
@@ -656,7 +908,7 @@ export class ComplexDeliveryWorkflowService {
     active.ready = ready
     let preparedRun: PreparedCheckpoint | undefined
     let attempt: DeliveryAttempt | undefined
-    let history: ReturnType<typeof this.store.history> | undefined
+    let history: ReturnType<ComplexDeliveryStore['history']> | undefined
     const onAbort = () => { if (active.queued && active.conversationId) void this.services.scheduler?.cancelTask(active.conversationId, 'delivery').catch(error => console.error('Failed to cancel queued delivery:', error)) }
     signal.addEventListener('abort', onAbort, { once: true })
     active.done = ready.then(async prepared => {
@@ -720,6 +972,11 @@ export class ComplexDeliveryWorkflowService {
       }
       this.active.delete(key)
       const id = active.conversationId
+      if (preparedRun?.run.contract && preparedRun.stage === 'execution' && preparedRun.run.status === 'execution-passed'
+        && !signal.aborted && !active.suppressFollowup && !this.automatic.has(key)) {
+        void this.runContract(workspaceId, { runId: input.runId, language: input.language }, 'formal')
+          .catch(error => console.error('Formal checkpoint could not finish:', error))
+      }
       if (id) this.releaseConversation(id)
     })
     void active.done.catch(error => console.error('Delivery lifecycle persistence failed:', error))
@@ -727,11 +984,12 @@ export class ComplexDeliveryWorkflowService {
   }
 
   private async approvedUpstream(run: ComplexDeliveryRun, stage: DeliveryCheckpoint) {
+    if (run.contract && stage !== 'analysis') await this.contractContext(run, ['tasks', 'execution'].includes(stage))
     const upstream: PreparedCheckpoint['upstream'] = {}
     let prior: ApprovedDocument | undefined
     for (const required of earlierStages(stage)) {
       const candidate = run[required]?.candidates.at(-1)
-      if (candidate && candidate.materialsSha256 !== run.intakeSha256) throw new Error('需求材料版本已变化，请重新通过需求分析。')
+      if (candidate && (candidate.materialsSha256 !== run.intakeSha256 || candidate.contractSha256 !== checkpointContractHash(run, required))) throw new Error('需求材料版本已变化，请重新通过需求分析。')
       const pending = DELIVERY_CHECKPOINTS.indexOf(deliveryCheckpointForStatus(run.status)) <= DELIVERY_CHECKPOINTS.indexOf(required)
         && run.status !== STATES[required].pass
       if (pending || candidate?.review?.verdict !== 'pass' || (prior && !sameDocument(candidate.upstream, prior.ref))) {
@@ -753,6 +1011,7 @@ export class ComplexDeliveryWorkflowService {
     if (!run) throw new Error('Complex delivery not found in this project.')
     if (this.services.storage.conversations && !await this.services.storage.conversations.getConversation(run.sourceConversationId)) throw new Error('来源会话已删除，不能启动流程。')
     onRun?.(run)
+    if (run.contract) await this.contractContext(run, ['plan', 'tasks', 'execution'].includes(stage))
     await this.store.confirmSource(run, input.sourceChoice)
     if (await this.confirmPublishedMerge(run, AbortSignal.timeout(8000))) throw new Error('This delivery has already been merged.')
     const upstream = await this.approvedUpstream(run, stage)
@@ -770,7 +1029,7 @@ export class ComplexDeliveryWorkflowService {
         if (checkpoint.progress?.attemptId === latest.id) checkpoint.progress = undefined
       }
     }
-    const valid = latest && document !== undefined && latest.materialsSha256 === run.intakeSha256
+    const valid = latest && document !== undefined && latest.materialsSha256 === run.intakeSha256 && latest.contractSha256 === checkpointContractHash(run, stage)
     const states = STATES[stage]
     const alreadyPassed = run.status === states.pass || earlierStages(deliveryCheckpointForStatus(run.status)).includes(stage)
     const latestIds = latest && document !== undefined ? verifiedAcceptanceIds(stage, latest, document, prior) : []
@@ -831,7 +1090,10 @@ export class ComplexDeliveryWorkflowService {
     const approved = priorStage ? upstream[priorStage] : undefined
     let sourceReady = false
     let upstreamInvalid = false
+    const contractFingerprint = checkpointContractHash(run, stage)
     const verifyUpstream = async () => {
+      await this.contractContext(run, ['plan', 'tasks', 'execution'].includes(stage))
+      if (checkpointContractHash(run, stage) !== contractFingerprint) throw new Error('实现契约在执行过程中发生变化。')
       for (const required of previousStages) {
         try {
           await this.store.readDocument(run, required, upstream[required]!.ref)
@@ -856,10 +1118,11 @@ export class ComplexDeliveryWorkflowService {
       const outputBudget = resolveModelOutputBudget(capabilities, undefined, false)
       const inputBudget = getModelInputBudgetTokens(model, capabilities.contextWindowTokens, outputBudget)
       await record?.({ kind: 'connection', at: Date.now(), providerId: provider.id, model })
+      const contractContext = await this.contractContext(run, ['plan', 'tasks', 'execution'].includes(stage))
       const materials = await this.store.materials(run)
       if (materials?.images.length && !supportsImageInput(capabilities)) throw new Error('当前模型不支持此流程的图片材料，请选择支持图片的模型后继续。')
       const agents = new DeliveryCheckpointAgents(provider, model, inputBudget, outputBudget, source, signal, language, this.store.sectionDirectory(run), reportActivity, materials)
-      const input = { title: run.title, requirement: run.requirement, commit: run.source.commit, approvedAnalysis: upstream.analysis,
+      const input = { ...contractContext, title: run.title, requirement: run.requirement, commit: run.source.commit, approvedAnalysis: upstream.analysis,
         approvedSolution: upstream.solution, approvedPlan: upstream.plan, approvedTasks: upstream.tasks, decisions: run.analysis?.decisions ?? [] }
       if (stage === 'execution') {
         if (!approved?.tasks?.tasks.length) throw new Error('Approve a structured task list before starting execution.')
@@ -869,12 +1132,13 @@ export class ComplexDeliveryWorkflowService {
         const manualFeedback = acceptance?.verdict.outcome === 'implementation' && sameDocument(rejected?.upstream, approved.ref)
           ? acceptance.verdict.reason : undefined
         const options = { store: this.store, run, checkpoint, taskRef: approved.ref, tasks: approved.tasks.tasks,
-          recipe: prepared.verification, repairTaskIds: prepared.repairTaskIds, language, signal, agents, verifyUpstream, approved: { ...input, manualFeedback } }
+          recipe: prepared.verification, repairTaskIds: prepared.repairTaskIds, language, signal, agents, verifyUpstream, approved: { ...input, ...contractContext, manualFeedback } }
         const latest = checkpoint.candidates.at(-1)
         const candidate = prepared.recovery === 'review' && latest ? latest
           : prepared.recovery === 'verify' && latest ? await reverifyDelivery(options, latest) : await implementDelivery(options)
         candidate.acceptanceIds = approved.acceptanceIds
         candidate.materialsSha256 = run.intakeSha256
+        candidate.contractSha256 = checkpointContractHash(run, stage)
         if (candidate !== latest) checkpoint.candidates.push(candidate)
         run.status = STATES.execution.checker
         checkpoint.activity = 'review'
@@ -896,13 +1160,13 @@ export class ComplexDeliveryWorkflowService {
           run.status = states.author
           await this.store.saveCheckpoint(run)
           const previousDocument = candidate ? await this.store.readDocument(run, stage, candidate).catch(() => undefined) : undefined
-          const draft = await agents.author(stage, { ...input, session: checkpoint.authorSessionId, previousDocument,
+          const draft = await agents.author(stage, { ...input, ...contractContext, session: checkpoint.authorSessionId, previousDocument,
             previousReview: candidate?.review }, approved?.acceptanceIds ?? [], upstream.plan?.outline)
           signal.throwIfAborted()
           await verifyUpstream()
           const id = randomUUID()
           const sha256 = await this.store.writeDocument(run, stage, id, draft.markdown)
-          candidate = { id, sha256, materialsSha256: run.intakeSha256, evidence: draft.evidence, openQuestions: draft.openQuestions, acceptanceIds: draft.acceptanceIds,
+          candidate = { id, sha256, contractSha256: checkpointContractHash(run, stage), materialsSha256: run.intakeSha256, evidence: draft.evidence, openQuestions: draft.openQuestions, acceptanceIds: draft.acceptanceIds,
             upstream: approved?.ref, planOutline: draft.planOutline, taskOutline: draft.taskOutline }
           checkpoint.candidates.push(candidate)
           run.status = states.checker
@@ -910,7 +1174,7 @@ export class ComplexDeliveryWorkflowService {
         }
         const markdown = await this.store.readDocument(run, stage, candidate)
         await record?.({ kind: 'candidate', at: Date.now(), candidateId: candidate.id })
-        const result = await agents.checker(stage, { ...input, session: checkpoint.checkerSessionId, candidate: { ...candidate, markdown } })
+        const result = await agents.checker(stage, { ...input, ...contractContext, session: checkpoint.checkerSessionId, candidate: { ...candidate, markdown } })
         signal.throwIfAborted()
         await this.store.readDocument(run, stage, candidate)
         await verifyUpstream()

@@ -1,3 +1,4 @@
+import { DeliveryContractPanel } from './DeliveryContractPanel'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { useAppStore } from '@/stores/use-app-store'
@@ -135,7 +136,7 @@ export function DeliveryWorkflowPanel({ conversationId }: { conversationId: stri
     {!loading && !error && !runs.length && <div className="py-4 text-sm leading-6 text-[var(--text-secondary)]"><p className="font-medium text-[var(--text-primary)]">{labels.empty}</p><p className="mt-2">{labels.hint}</p></div>}
     {!loading && !error && run && run.id === selectedId && <>
       <h2 className="break-words text-sm font-semibold text-[var(--text-primary)]">{run.title}</h2>
-      <p role="status" className="mt-1 text-xs text-[var(--text-secondary)]">{run.queued ? language === 'zh' ? '正在排队' : language === 'ja' ? '実行待ち' : 'Queued' : run.finalizing ? ({ zh: { acceptance: '正在记录验收', integration: '正在执行合并前检查', merge: '正在本地合并' }, en: { acceptance: 'Recording acceptance', integration: 'Checking integration', merge: 'Merging locally' }, ja: { acceptance: '受け入れを保存中', integration: '統合確認中', merge: 'ローカルマージ中' } }[language][run.finalizing]) : status}</p>
+      <p role="status" className="mt-1 text-xs text-[var(--text-secondary)]">{run.queued ? language === 'zh' ? '正在排队' : language === 'ja' ? '実行待ち' : 'Queued' : run.finalizing ? ({ zh: { contract: '正在处理需求/规格/验证', acceptance: '正在记录验收', integration: '正在执行合并前检查', merge: '正在本地合并' }, en: { contract: 'Processing requirement/specification/verification', acceptance: 'Recording acceptance', integration: 'Checking integration', merge: 'Merging locally' }, ja: { contract: '要件・仕様・検証を処理中', acceptance: '受け入れを保存中', integration: '統合確認中', merge: 'ローカルマージ中' } }[language][run.finalizing]) : status}</p>
       {(isDeliveryCheckpointActive(run.status) || run.advancing || run.finalizing) && <Button size="sm" variant="outline" disabled={stopping === run.id} onClick={() => void stop(run.id)}>{language === 'zh' ? '停止此流程' : language === 'ja' ? 'このフローを停止' : 'Stop this workflow'}</Button>}
       {liveError && <p role="alert" className="mt-3 text-xs text-amber-700 dark:text-amber-300">{language === 'zh' ? '刷新失败，正在重试；当前显示上次读取的状态。' : language === 'ja' ? '更新を再試行中です。前回の状態を表示しています。' : 'Refresh failed; retrying. Showing the last received state.'} {liveError}</p>}
       <DeliveryDashboard key={run.id} run={run} language={language} updatedAt={updatedAt} openActions={() => actionsRef.current?.scrollIntoView({ block: 'start' })} openDocument={openDocument} />
@@ -143,7 +144,7 @@ export function DeliveryWorkflowPanel({ conversationId }: { conversationId: stri
       {run.materials?.length ? <details className="delivery-history"><summary>{language === 'zh' ? '需求材料快照' : language === 'ja' ? '要件資料の保存版' : 'Requirement material snapshots'} · {run.materials.length}</summary><ul className="delivery-history__body">{run.materials.map(material => <li key={material.id}>{material.name} · {material.characters ?? material.size} {material.characters !== undefined ? 'chars' : 'bytes'} · <code>{material.sha256.slice(0, 8)}</code></li>)}</ul></details> : null}
       <DeliveryHistory key={`${run.id}-history`} conversationId={conversationId} runId={run.id} status={run.status} language={language} />
       <p className="mb-4 break-all text-xs text-[var(--text-secondary)]" title={run.source.commit}>{labels.source} · {run.source.branch} · {run.source.commit.slice(0, 8)}</p>
-      <div ref={actionsRef} data-delivery-actions><DeliveryCheckpointPanel key={run.id} run={run} conversationId={conversationId} language={language} onUpdate={update} /></div>
+      <div ref={actionsRef} data-delivery-actions><DeliveryContractPanel key={`${run.id}-${run.contract?.requirement?.id ?? "intake"}`} run={run} conversationId={conversationId} language={language} onUpdate={update} /><DeliveryCheckpointPanel key={run.id} run={run} conversationId={conversationId} language={language} onUpdate={update} /></div>
     </>}
   </section>
 }

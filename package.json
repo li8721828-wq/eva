@@ -1,12 +1,12 @@
 {
   "name": "eva",
-  "version": "0.1.267",
+  "version": "0.1.271",
   "description": "Eva - AI Coding Agent Desktop Client",
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev --no-clearScreen",
     "dev:debug": "electron-vite dev --no-clearScreen --remoteDebuggingPort=9222",
-    "build": "node scripts/clean-output.mjs && node scripts/prepare-execution-engines.mjs && electron-vite build",
+    "build": "node scripts/clean-output.mjs && node scripts/prepare-execution-engines.mjs && node scripts/prepare-formal-toolchain.mjs && node scripts/verify-formal-toolchain.mjs && electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "preview": "electron-vite preview",
     "rebuild": "electron-rebuild -f -w node-pty",
@@ -24,7 +24,9 @@
     "build:rust:debug": "napi build --platform --cargo-cwd crates/eva-sandbox --js-package-name eva_sandbox --js index.cjs --dts index.d.ts native",
     "test:rust": "cargo test --manifest-path crates/eva-sandbox/Cargo.toml",
     "check:rust": "cargo check --manifest-path crates/eva-sandbox/Cargo.toml",
-    "clippy": "cargo clippy --manifest-path crates/eva-sandbox/Cargo.toml -- -D warnings"
+    "clippy": "cargo clippy --manifest-path crates/eva-sandbox/Cargo.toml -- -D warnings",
+    "prepare:formal": "node scripts/prepare-formal-toolchain.mjs --download",
+    "verify:formal": "node scripts/verify-formal-toolchain.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.32.1",
@@ -252,6 +254,10 @@
       {
         "from": "src/renderer/assets/fonts/noto-sans-sc/LICENSE",
         "to": "licenses/NotoSansSC-OFL.txt"
+      },
+      {
+        "from": "build/formal-toolchain",
+        "to": "formal-toolchain"
       }
     ],
     "win": {

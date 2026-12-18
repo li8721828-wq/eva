@@ -5,6 +5,7 @@ import type { ComplexDeliveryRun, DeliveryExecutionResult, DeliveryIntegrationCh
 import { DeliveryExecutionWorktree, deliveryPatchHash } from './delivery-execution-worktree'
 import { verifyDeliverySnapshot } from './delivery-verification'
 import { redactSensitiveText } from './memory-sanitizer'
+import type { ContractPublication, DeliveryAcceptanceSuite } from '../../shared/types/delivery-contract'
 
 export function deliveryIntegrationError(error: unknown): string {
   return redactSensitiveText(error instanceof Error ? error.message : 'The integration check could not complete.', 800)
@@ -25,7 +26,9 @@ export async function applyDeliveryPatch(tree: DeliveryExecutionWorktree, root: 
 }
 
 export async function checkDeliveryIntegration(source: ComplexDeliveryRun['source'], record: DeliveryIntegrationCheck,
-  execution: DeliveryExecutionResult, patch: Buffer, recipe: DeliveryVerificationRecipe, signal: AbortSignal): Promise<DeliveryIntegrationCheck> {
+  execution: DeliveryExecutionResult, patch: Buffer, recipe: DeliveryVerificationRecipe, signal: AbortSignal,
+  formal?: (tree: DeliveryExecutionWorktree, treeHash: string, targetCommit: string) => Promise<NonNullable<DeliveryIntegrationCheck['formalReport']>>,
+  acceptanceSuite?: ContractPublication<DeliveryAcceptanceSuite>): Promise<DeliveryIntegrationCheck> {
   const { branch } = record
   const targetCommit = await deliveryTargetCommit(source, branch, signal)
   record = { ...record, targetCommit }
@@ -47,7 +50,10 @@ export async function checkDeliveryIntegration(source: ComplexDeliveryRun['sourc
       return { ...record, status: 'blocked', error: 'The trial application did not reproduce the reviewed change set.' }
     }
     record = { ...record, appliedPatchSha256, appliedTree: applied.tree }
-    const verification = await verifyDeliverySnapshot(tree, recipe, appliedPatchSha256, signal)
+    const verification = await verifyDeliverySnapshot(tree, recipe, appliedPatchSha256, signal, acceptanceSuite)
+    const formalReport = formal && verification.status === 'passed' ? await formal(tree, applied.tree, targetCommit) : undefined
+    if (formalReport?.status === 'blocked') return { ...record, verification, formalReport, status: 'blocked', error: formalReport.error || 'Final-tree formal verification did not satisfy the required properties.' }
+    if (formalReport) record = { ...record, formalReport, formalSha256: formalReport.sha256 }
     await tree.verifyTrackedTree(applied.tree)
     if (await deliveryTargetCommit(source, branch, signal).catch(() => undefined) !== targetCommit) {
       signal.throwIfAborted()

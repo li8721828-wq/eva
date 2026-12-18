@@ -1,9 +1,9 @@
 import { DELIVERY_CHECKPOINTS, deliveryCheckpointForStatus, isDeliveryCheckpointActive } from '../../shared/types/complex-delivery'
 import type { ComplexDeliveryDetail, DeliveryCheckpoint, DeliveryTaskDefinition } from '../../shared/types/complex-delivery'
 
-export type DeliveryNodeId = 'source' | DeliveryCheckpoint | 'acceptance' | 'integration' | 'merge'
+export type DeliveryNodeId = 'normalization' | 'specification' | 'dsl' | 'acceptance-tests' | 'formal' | 'source' | DeliveryCheckpoint | 'acceptance' | 'integration' | 'merge'
 export type DeliveryNodeState = 'pending' | 'running' | 'completed' | 'waiting' | 'blocked' | 'failed' | 'stopped'
-export type DeliveryWaitReason = 'baseline' | 'analysis' | 'handoff' | 'decision' | 'execution' | 'acceptance' | 'integration' | 'merge' | 'failed' | 'stopped' | 'blocked'
+export type DeliveryWaitReason = 'contract' | 'baseline' | 'analysis' | 'handoff' | 'decision' | 'execution' | 'acceptance' | 'integration' | 'merge' | 'failed' | 'stopped' | 'blocked'
 export interface DeliveryDashboardNode {
   id: DeliveryNodeId
   state: DeliveryNodeState
@@ -62,6 +62,34 @@ export function deliveryDashboard(run: ComplexDeliveryDetail) {
     : integration?.status === 'checking' ? 'running' : integration && integration.status !== 'interrupted' ? 'blocked'
       : integration?.status === 'interrupted' ? 'stopped' : accepted ? 'waiting' : 'pending', detail: integration?.error })
   nodes.push({ id: 'merge', state: merged ? 'completed' : integration?.status === 'passed' ? 'waiting' : 'pending' })
+  const contract = run.contract
+  if (contract) {
+    const visibleState = (phase: typeof contract.phase): DeliveryNodeState => contract.phase !== phase ? 'pending'
+      : run.finalizing === 'contract' ? 'running' : contract.state === 'failed' ? 'failed'
+        : ['stopped', 'interrupted'].includes(contract.state) ? 'stopped' : contract.state === 'blocked' ? 'blocked' : 'waiting'
+    const normalized = Boolean(contract.confirmedRequirement && contract.requirement?.id === contract.confirmedRequirement.id && contract.requirement.sha256 === contract.confirmedRequirement.sha256)
+    nodes.unshift({ id: 'normalization', state: normalized ? 'completed' : visibleState('normalization'),
+      document: contract.requirement ? JSON.stringify(contract.requirement.data) : undefined, detail: contract.phase === 'normalization' ? contract.error : undefined })
+    const insert = nodes.findIndex(node => node.id === 'plan')
+    nodes.splice(insert, 0,
+      { id: 'specification', state: contract.specification?.review.verdict === 'pass' ? 'completed' : visibleState('specification'), document: contract.specification ? JSON.stringify(contract.specification.data) : undefined },
+      { id: 'dsl', state: contract.dsl?.review.verdict === 'pass' ? 'completed' : visibleState('dsl'), document: contract.dsl ? JSON.stringify(contract.dsl.data) : undefined })
+    if (contract.version === 2) nodes.splice(nodes.findIndex(node => node.id === 'execution'), 0,
+      { id: 'acceptance-tests', state: contract.acceptanceSuite?.review.verdict === 'pass' ? 'completed' : visibleState('acceptance-tests'), document: contract.acceptanceSuite ? JSON.stringify(contract.acceptanceSuite.data) : undefined })
+    const formalIndex = nodes.findIndex(node => node.id === 'acceptance')
+    const formalValid = Boolean(run.manualAcceptance && contract.formal && contract.formal.status !== 'blocked'
+      && run.manualAcceptance.basis.formalSha256 === contract.formal.sha256)
+    nodes.splice(formalIndex, 0, { id: 'formal', state: formalValid ? 'completed' : visibleState('formal'), detail: contract.formal?.error || (contract.phase === 'formal' ? contract.error : undefined) })
+    const pendingContract = !normalized ? 'normalization' : run.finalizing === 'contract' || contract.state !== 'completed' ? contract.phase
+      : run.status === 'solution-passed' && !contract.specification ? 'specification' : run.status === 'solution-passed' && !contract.dsl ? 'dsl'
+        : run.status === 'execution-passed' && !formalValid ? 'formal' : undefined
+    if (pendingContract) {
+      for (const node of nodes) node.current = false
+      const selected = nodes.find(node => node.id === pendingContract)!
+      selected.current = true
+      selected.detail = contract.error || selected.detail
+    }
+  }
   const current = nodes.find(node => node.current) ?? nodes.find(node => node.state !== 'completed') ?? nodes.at(-1)!
   current.current = true
   if (run.queued) current.state = 'waiting'
@@ -88,7 +116,7 @@ export function deliveryDashboard(run: ComplexDeliveryDetail) {
     return { task, state, waitingFor, summary: record?.summary, files: record?.files ?? [], repairing: Boolean(repair?.taskIds.includes(task.id)) }
   })
   const planCandidate = stageIndex >= 2 && run.planDocument ? run.plan?.candidates.at(-1) : undefined
-  const waitReason: DeliveryWaitReason | undefined = pendingSource ? 'baseline' : current.state === 'failed' ? 'failed'
+  const waitReason: DeliveryWaitReason | undefined = ['normalization', 'specification', 'dsl', 'acceptance-tests', 'formal'].includes(current.id) ? 'contract' : pendingSource ? 'baseline' : current.state === 'failed' ? 'failed'
     : current.state === 'stopped' ? 'stopped' : current.state === 'blocked' ? 'blocked'
       : run.status.endsWith('-needs-decision') ? 'decision'
         : run.advancing && current.state !== 'running' ? 'handoff'

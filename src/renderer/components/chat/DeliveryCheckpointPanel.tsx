@@ -126,6 +126,7 @@ export function DeliveryCheckpointPanel({ run, conversationId, language, onUpdat
     tasks: taskCopy[language],
     execution: executionLabels,
   }
+  const contractPending = Boolean(run.contract && (!run.contract.confirmedRequirement || (['solution-passed', 'plan-passed', 'tasks-passed'].includes(run.status) && run.contract.dsl?.review.verdict !== 'pass')))
   const showVerification = nextStage === 'execution' && !active && !waitingForDecision && run.status !== 'execution-passed'
   const progress = stage === 'execution' ? run.execution?.progress : undefined
   const rejection = run.acceptanceDecisions?.at(-1)?.verdict
@@ -222,7 +223,7 @@ export function DeliveryCheckpointPanel({ run, conversationId, language, onUpdat
       <p className="text-xs text-[var(--text-secondary)]">{executionLabels.hint}</p>
     </div>}
     {active && <Button size="sm" variant="outline" disabled={sending} onClick={() => void stop()}>{actions[stage].stop}</Button>}
-    {!pendingSource && !run.merged && !run.advancing && !active && !waitingForDecision && !(passed && nextStage === stage) && <Button size="sm" disabled={sending || Boolean(showVerification && testKind && !testTarget.trim()) || Boolean(recovering && recoveryMode === 'revise' && !repairTaskIds.length)} onClick={() => void start()}>
+    {!contractPending && !run.finalizing && !pendingSource && !run.merged && !run.advancing && !active && !waitingForDecision && !(passed && nextStage === stage) && <Button size="sm" disabled={sending || Boolean(showVerification && testKind && !testTarget.trim()) || Boolean(recovering && recoveryMode === 'revise' && !repairTaskIds.length)} onClick={() => void start()}>
       {recovering ? recoveryLabels[recoveryMode ?? 'auto'] : firstAttempt ? actions[nextStage].start : actions[nextStage].retry}
     </Button>}
     {review && !returned && <div className="rounded-md border border-[var(--ui-border-strong)] px-3 py-2 text-sm text-[var(--text-primary)]">
@@ -250,7 +251,7 @@ export function DeliveryCheckpointPanel({ run, conversationId, language, onUpdat
       <p className="select-all break-all px-3 pb-2 text-xs text-[var(--text-secondary)]">{run.patchPath}</p>
       <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words border-t border-[var(--ui-border-strong)] px-3 py-2 text-xs">{run.patchPreview}</pre>
     </details>}
-    {run.manualAcceptance && <DeliveryAcceptancePanel key={run.manualAcceptance.basis.id} run={run} language={language} sending={sending}
+    {run.manualAcceptance && <DeliveryAcceptancePanel key={`${run.manualAcceptance.basis.id}-${run.manualAcceptance.basis.formalSha256 ?? ''}`} run={run} language={language} sending={sending}
       accept={verdict => void send(() => window.eva.complexDelivery.submitAcceptance(conversationId, { runId: run.id, basis: run.manualAcceptance!.basis, verdict }))}
       check={acceptanceId => void send(() => window.eva.complexDelivery.checkIntegration(conversationId, run.id, acceptanceId))}
       merge={input => void send(async () => { await window.eva.complexDelivery.merge(conversationId, input) })} />}

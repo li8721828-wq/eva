@@ -71,6 +71,7 @@ export function DeliveryAcceptancePanel({ run, language, sending, accept, check,
 }) {
   const labels = copy[language]
   const [confirmed, setConfirmed] = useState<string[]>([])
+  const [acknowledged, setAcknowledged] = useState<string[]>([])
   const [rejecting, setRejecting] = useState(false)
   const [reason, setReason] = useState('')
   const [integrationRequested, setIntegrationRequested] = useState(false)
@@ -80,6 +81,7 @@ export function DeliveryAcceptancePanel({ run, language, sending, accept, check,
   const { basis, scenarios, decision, verification } = acceptance
   const verdict = decision?.verdict
   const accepted = verdict?.outcome === 'accepted' ? verdict : undefined
+  const unproved = run.contract?.formal?.obligations?.filter(item => item.policy === 'optional' && item.status === 'unproved').map(item => item.acceptanceId) ?? []
   const integration = run.integrationCheck
   const checking = integration?.status === 'checking' || (sending && integrationRequested && !mergeConfirmation)
   const mergeInput = decision && integration?.status === 'passed' && integration.targetCommit && integration.appliedPatchSha256
@@ -106,8 +108,10 @@ export function DeliveryAcceptancePanel({ run, language, sending, accept, check,
         </li>)}
       </ul>
       <VerificationDetails label={labels.evidence} command={verification.command} output={verification.output} />
+      {verification.acceptance && <div className="space-y-1 text-xs" aria-label={language === 'zh' ? '逐项验收测试证据' : 'Acceptance test evidence'}>{verification.acceptance.cases.map(item => <p key={item.acceptanceId} className="break-all">{item.acceptanceId} · {item.status} · {item.path}#{item.testName}</p>)}</div>}
+      {unproved.map(id => <label key={id} className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300"><input type="checkbox" disabled={Boolean(accepted) || sending} checked={(accepted?.acknowledgedUnprovedIds ?? acknowledged).includes(id)} onChange={event => setAcknowledged(previous => event.target.checked ? [...previous, id] : previous.filter(value => value !== id))} />{language === 'zh' ? `${id}：我已知晓这项可选性质尚未证明，不能视为证明通过。` : language === 'ja' ? `${id}：任意の性質が未証明であることを確認しました。` : `${id}: I acknowledge this optional property remains unproved.`}</label>)}
       {!accepted && !rejecting && <div className="flex flex-wrap gap-2">
-        <Button size="sm" disabled={sending || confirmed.length !== scenarios.length} onClick={() => accept({ outcome: 'accepted', confirmedIds: confirmed })}>{labels.accept}</Button>
+        <Button size="sm" disabled={sending || confirmed.length !== scenarios.length || unproved.some(id => !acknowledged.includes(id))} onClick={() => accept({ outcome: 'accepted', confirmedIds: confirmed, ...(unproved.length ? { acknowledgedUnprovedIds: acknowledged } : {}) })}>{labels.accept}</Button>
         <Button size="sm" variant="outline" disabled={sending} onClick={() => setRejecting(true)}>{labels.reject}</Button>
       </div>}
       {!accepted && rejecting && <div className="space-y-2">

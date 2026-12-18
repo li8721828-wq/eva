@@ -6,6 +6,7 @@ import type { DeliveryAgentTools, DeliveryCheckpointAgents } from './delivery-ch
 import { coversDeliveryPath, DeliveryExecutionWorktree, deliveryExecutionPath, deliveryPatchHash } from './delivery-execution-worktree'
 import { verifyDeliverySnapshot } from './delivery-verification'
 import { randomUUID, createHash } from 'node:crypto'
+import { acceptanceSuiteFor } from './delivery-acceptance-suite'
 
 const READ: ToolDefinition = { name: 'read_delivery_file', description: 'Read exact UTF-8 text from the isolated candidate, up to 60 lines. Use / separators.',
   parameters: { type: 'object', properties: { path: { type: 'string' }, start: { type: 'integer', minimum: 1 } }, required: ['path'], additionalProperties: false } }
@@ -95,6 +96,7 @@ export async function reverifyDelivery(input: ExecuteDeliveryInput, previous: De
   input.checkpoint.activity = 'verification'
   await store.saveCheckpoint(run)
   const result = previous.executionResult
+  const acceptanceSuite = recipe ? await acceptanceSuiteFor(store, run, recipe) : undefined
   if (!result) throw new Error('The execution candidate has no frozen patch.')
   await store.readDocument(run, 'execution', previous)
   const artifact = await store.readExecutionPatch(run, previous.id, result.patchSha256)
@@ -115,7 +117,7 @@ export async function reverifyDelivery(input: ExecuteDeliveryInput, previous: De
       await store.saveCheckpoint(run)
       const base = new DeliveryExecutionWorktree(root, run.source, signal, 'baseline-tree')
       await base.prepare()
-      baseline = await verifyDeliverySnapshot(base, recipe, run.source.commit, signal)
+      baseline = await verifyDeliverySnapshot(base, recipe, run.source.commit, signal, acceptanceSuite)
       await base.verifyTrackedTree(run.source.commit)
     }
     input.checkpoint.activity = 'verification'
@@ -125,7 +127,7 @@ export async function reverifyDelivery(input: ExecuteDeliveryInput, previous: De
     if (artifact.patch.length) await test.apply((await store.readExecutionPatch(run, id, patchSha256)).path)
     const tested = await test.snapshot()
     if (deliveryPatchHash(tested.patch) !== patchSha256) throw new Error('The test copy does not match the frozen patch.')
-    verification = await verifyDeliverySnapshot(test, recipe, patchSha256, signal)
+    verification = await verifyDeliverySnapshot(test, recipe, patchSha256, signal, acceptanceSuite)
     await test.verifyTrackedTree(tested.tree)
   } else if (recipe) verification = { status: 'blocked', command: recipe.kind, snapshot: patchSha256, output: 'Confirm that tests with external effects use an isolated environment.' }
   await verifyUpstream()
@@ -179,6 +181,7 @@ export async function implementDelivery(input: ExecuteDeliveryInput): Promise<De
     return patchSha256
   }
   await persistProgress()
+  const acceptanceSuite = recipe ? await acceptanceSuiteFor(store, run, recipe) : undefined
   const testAllowed = recipe && (recipe.isolated || tasks.every(task => !task.verification.effects.length))
   let baseline: DeliveryExecutionResult['baseline']
   if (recipe && testAllowed) {
@@ -186,7 +189,7 @@ export async function implementDelivery(input: ExecuteDeliveryInput): Promise<De
     await store.saveCheckpoint(run)
     const baselineTree = new DeliveryExecutionWorktree(root, run.source, signal, 'baseline-tree')
     await baselineTree.prepare()
-    baseline = await verifyDeliverySnapshot(baselineTree, recipe, run.source.commit, signal)
+    baseline = await verifyDeliverySnapshot(baselineTree, recipe, run.source.commit, signal, acceptanceSuite)
     await baselineTree.verifyTrackedTree(run.source.commit)
   }
   checkpoint.activity = 'tasks'
@@ -217,7 +220,7 @@ export async function implementDelivery(input: ExecuteDeliveryInput): Promise<De
     if (snapshot.patch.length) await verificationTree.apply((await store.readExecutionPatch(run, id, patchSha256)).path)
     const testSnapshot = await verificationTree.snapshot()
     if (deliveryPatchHash(testSnapshot.patch) !== patchSha256) throw new Error('Independent test copy does not match the candidate patch.')
-    verification = await verifyDeliverySnapshot(verificationTree, recipe, patchSha256, signal)
+    verification = await verifyDeliverySnapshot(verificationTree, recipe, patchSha256, signal, acceptanceSuite)
     await verificationTree.verifyTrackedTree(testSnapshot.tree)
   } else if (recipe) {
     verification = { status: 'blocked', command: recipe.kind, snapshot: patchSha256, output: 'Confirm that tests with external effects use an isolated environment.' }

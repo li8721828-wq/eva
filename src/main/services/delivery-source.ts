@@ -20,8 +20,9 @@ export const deliveryReadTools: ToolDefinition[] = [
 export class DeliverySource {
   private readonly files: Promise<Map<string, string>>
 
-  constructor(private readonly source: ComplexDeliveryRun['source'], private readonly signal: AbortSignal) {
+  constructor(private readonly source: ComplexDeliveryRun['source'], private readonly signal: AbortSignal, materialOnly = false) {
     if (!/^(?:[\da-f]{40}|[\da-f]{64})$/.test(source.commit)) throw new Error('Invalid delivery commit.')
+    if (materialOnly) { this.files = Promise.resolve(new Map()); return }
     this.files = this.execute(['ls-tree', '-rz', '--full-tree', source.commit]).then(stdout => {
       const files = new Map<string, string>()
       for (const record of stdout.split('\0')) {

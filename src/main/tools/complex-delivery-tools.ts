@@ -38,21 +38,21 @@ export function createComplexDeliveryTool(storage: StorageManager, workflow: Com
           requestId: uuidV5(context.complexDeliveryMessageId, sourceConversationId), title: args.title, requirement: args.requirement,
         })
         runId = run.id
-        if (run.status === 'awaiting-analysis' && !(run.source.preflight?.files.length && !run.source.confirmed) && !workflow.isAdvancing(workspaceId, runId)) {
+        if (run.status === 'awaiting-analysis' && (run.contract || !(run.source.preflight?.files.length && !run.source.confirmed)) && !workflow.isAdvancing(workspaceId, runId)) {
           await workflow.advance(workspaceId, { runId, language: preferred })
         }
       } else if ((action === 'resume' || action === 'status') && typeof args.runId === 'string') {
         runId = args.runId
         const run = await storage.complexDeliveries.get(workspaceId, runId)
         if (run?.sourceConversationId !== sourceConversationId) throw new Error('This delivery does not belong to the current chat.')
-        if (action === 'resume' && !(run.source.preflight?.files.length && !run.source.confirmed)) await workflow.advance(workspaceId, { runId, language: preferred })
+        if (action === 'resume' && (run.contract || !(run.source.preflight?.files.length && !run.source.confirmed))) await workflow.advance(workspaceId, { runId, language: preferred })
       } else {
         throw new Error('Choose a delivery action and provide the required fields.')
       }
       const detail = await workflow.detail(workspaceId, runId)
       if (!detail) throw new Error('The delivery could not be found.')
       return JSON.stringify({ id: detail.id, title: detail.title, status: detail.status, advancing: detail.advancing,
-        merged: Boolean(detail.merged), awaitingSourceChoice: Boolean(detail.source.preflight?.files.length && !detail.source.confirmed), visibleInCurrentChat: true })
+        merged: Boolean(detail.merged), contract: detail.contract ? { phase: detail.contract.phase, state: detail.contract.state, error: detail.contract.error } : undefined, awaitingSourceChoice: Boolean(detail.source.preflight?.files.length && !detail.source.confirmed), visibleInCurrentChat: true })
     },
   }
 }

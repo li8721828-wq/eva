@@ -61,7 +61,7 @@ beforeAll(async () => {
   ].join('\n'))
   git(repo, 'add', 'src/Refund.java', 'src/RefundFixture.java', 'src/refund.test.mjs')
   git(repo, '-c', 'user.name=Eva Test', '-c', 'user.email=eva@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Initial')
-  store = new ComplexDeliveryStore(path.join(root, 'data'))
+  store = new ComplexDeliveryStore(path.join(root, 'data'), { legacyFixtures: true })
 }, 15000)
 
 afterAll(async () => {
@@ -76,7 +76,7 @@ describe('complex delivery intake', () => {
     const draft = { ...input(), requirement: '  同一退款回调只能记账一次。\n' }
     const before = git(repo, 'status', '--porcelain')
     const run = await store.create(scope(), draft)
-    const reopened = new ComplexDeliveryStore(path.join(root, 'data'))
+    const reopened = new ComplexDeliveryStore(path.join(root, 'data'), { legacyFixtures: true })
     expect(run).toMatchObject({ id: draft.requestId, workspaceId, sourceConversationId, requirement: draft.requirement, status: 'awaiting-analysis' })
     expect(run.source).toMatchObject({ repositoryRoot: await fs.realpath(repo), commit: git(repo, 'rev-parse', 'HEAD') })
     expect(await reopened.get(workspaceId, run.id)).toEqual(run)

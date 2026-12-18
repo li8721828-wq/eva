@@ -10,7 +10,6 @@ import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/Badge'
 import { MessageList } from './MessageList'
 import { InputBar } from './InputBar'
-import { ChatRunStatus } from './ChatRunStatus'
 import { ChatErrorPanel } from './ChatErrorPanel'
 import { TeamCollaborationPanel } from './TeamCollaborationPanel'
 import { Bot, AlertCircle, ShieldAlert, Terminal, PanelRight, PanelRightClose, X, UsersRound, Square, GitBranch, ShieldCheck, Pin, Globe } from 'lucide-react'
@@ -313,7 +312,6 @@ export function ChatPanel({ className, onOpenBrowser }: ChatPanelProps) {
       <MessageList className="flex-1" />
 
       {/* Input */}
-      <ChatRunStatus />
       <InputBar />
     </div>
   )

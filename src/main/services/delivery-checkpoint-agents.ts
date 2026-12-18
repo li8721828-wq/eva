@@ -38,11 +38,12 @@ Return {"verdict":"pass|revise|decision|blocked","summary":"...","findings":[{"k
 
 type EvidenceMap = Map<string, DeliverySourceEvidence>
 export interface DeliveryAgentTools {
+  materialOnly?: boolean
   definitions: ToolDefinition[]
   call(name: string, args: Record<string, unknown>, evidence: EvidenceMap, prefix: string): Promise<string>
 }
 
-const IMPLEMENTER = `You are the Author Agent implementing a single approved delivery task in an isolated worktree. Read the current files before editing. Perform only the current task, honor its literal change scope and preceding tasks, and preserve approved acceptance expectations. Address any manualFeedback relevant to this task without expanding its approved scope. Use the registered edit tool to make actual changes. The host runs verification separately. A verification-only task may read files but cannot edit. If a completion criterion cannot be satisfied with your allowed scope, report that limit. Return {"completed":true,"summary":"concrete changes or verification work, without unsupported claims"}. Use completed:false if work is incomplete.`
+const IMPLEMENTER = `You are the Author Agent implementing a single approved delivery task in an isolated worktree. Read the current files before editing. Perform only the current task, honor its literal change scope and preceding tasks, and preserve approved acceptance expectations. Address any manualFeedback relevant to this task without expanding its approved scope. Use the registered edit tool to make actual changes. If businessDsl declares formalProperties, its target source module must stay within the bundled finite reducer adapter: one named exported synchronous two-argument function plus erased types; use string/boolean literals, local const, if/else or ternary, strict equality/inequality, boolean logic and returned state/actions objects and string arrays. Calls, imports, globals, property access, loops, switch, assignment and side effects are unsupported. Do not introduce an artificial disconnected reducer just to satisfy a proof. The host runs verification separately. A verification-only task may read files but cannot edit. If a completion criterion cannot be satisfied with your allowed scope, report that limit. Return {"completed":true,"summary":"concrete changes or verification work, without unsupported claims"}. Use completed:false if work is incomplete.`
 const EXECUTION_CHECKER = `You are the independent Checker Agent at the delivery execution checkpoint. Read the actual changes.patch with the registered tool and cite that read. Compare the candidate files and patch with all approved upstream documents, task scopes, and acceptance outcomes. Check that the candidate addresses any manualFeedback within the approved scope. Inspect relevant test assertions, missing coverage, skipped or weakened tests, and baseline versus candidate results. A passing command alone is not proof of every acceptance condition. Report verifiedAcceptanceIds only for criteria actually covered by successful evidence at this exact patch. Choose blocked for missing verification evidence or prerequisites, revise for fixable code gaps, decision for a business choice, and pass only when the patch is ready for manual acceptance and every approved acceptance criterion is covered by verified evidence. Do not edit candidate or claim unrun tests.
 Return {"verdict":"pass|revise|decision|blocked","summary":"...","findings":[{"kind":"change|decision|blocked|note","detail":"task or acceptance ID and evidence","resolution":"what is needed"}],"evidenceIds":["C1"],"verifiedAcceptanceIds":["AC-01"]}. Use decision, blocked, revise, then pass in order of priority.`
 
@@ -103,10 +104,10 @@ function appendCitations(markdown: string[], evidence: DeliverySourceEvidence[],
   if (evidence.length) markdown.push(`## ${heading}`, evidence.map(source => `- ${source.id} ${source.path} · L${source.start}–L${source.end}`).join('\n'))
 }
 
-function candidate(value: unknown, reads: EvidenceMap, language: RunDeliveryAnalysisInput['language']) {
+function candidate(value: unknown, reads: EvidenceMap, language: RunDeliveryAnalysisInput['language'], confirmed?: import('../../shared/types/delivery-contract').NormalizedRequirement) {
   const data = object(value)
   const overview = text(data.markdown, 18_000)
-  const acceptance = list(data.acceptance, item => {
+  const acceptance = confirmed ? confirmed.acceptance.map(item => [item.scenario, item.preconditions, item.input, item.expected, item.verification]) : list(data.acceptance, item => {
     const input = object(item)
     return [text(input.scenario), text(input.preconditions), text(input.input), text(input.expected), text(input.verification)]
   }, 20)
@@ -114,7 +115,7 @@ function candidate(value: unknown, reads: EvidenceMap, language: RunDeliveryAnal
   const openQuestions = list(data.openQuestions, item => text(item), 16)
   const evidence = citations(data.evidenceIds, reads)
   const [title, criteria, questions, sources, ...fields] = sections[language]
-  const acceptanceIds = acceptance.map((_item, index) => acceptanceId(index))
+  const acceptanceIds = confirmed ? confirmed.acceptance.map(item => item.id) : acceptance.map((_item, index) => acceptanceId(index))
   const markdown = [`# ${title}`, overview, `## ${criteria}`, ...acceptance.map(([scenario, ...values], index) =>
     [`### ${acceptanceIds[index]} ${scenario}`, ...values.map((value, field) => `- **${fields[field]}** ${value}`)].join('\n'))]
   if (openQuestions.length) markdown.push(`## ${questions}`, openQuestions.map(question => `- ${question}`).join('\n'))
@@ -339,10 +340,16 @@ export class DeliveryCheckpointAgents {
     private readonly language: RunDeliveryAnalysisInput['language'], private readonly sectionDirectory?: string,
     private readonly reportActivity?: (activity: DeliveryAgentActivity | undefined) => void | Promise<void>, private readonly materials?: DeliveryMaterialAccess) {}
 
+  contract<T>(role: string, input: object, validate: (value: unknown) => T, checker = false, materialOnly = false): Promise<T> {
+    return this.run(role, input, checker ? 'C' : 'A', value => validate(value), { definitions: [], materialOnly,
+      call: async () => { throw new Error('Contract authors cannot execute project actions.') } }, !checker && materialOnly)
+  }
+
   author(stage: DeliveryCheckpoint, input: { commit: string; [key: string]: unknown }, approvedIds: string[], outline?: DeliveryPlanOutline): Promise<
     Pick<DeliveryCheckpointCandidate, 'evidence' | 'openQuestions' | 'acceptanceIds' | 'planOutline' | 'taskOutline'> & { markdown: string }
   > {
-    if (stage === 'analysis') return this.run(AUTHOR, input, 'A', (value, evidence) => candidate(value, evidence, this.language), undefined, true)
+    if (stage === 'analysis') return this.run(AUTHOR, input, 'A', (value, evidence) => candidate(value, evidence, this.language,
+      input.confirmedRequirement as import('../../shared/types/delivery-contract').NormalizedRequirement | undefined), undefined, true)
     if (stage === 'solution') return this.run(SOLUTION_AUTHOR, input, 'A', (value, evidence) => solution(value, evidence, this.language, approvedIds))
     if (stage === 'plan') return this.run(PLAN_AUTHOR, input, 'A', (value, evidence) => plan(value, evidence, this.language, approvedIds, input.commit))
     if (stage !== 'tasks' || !outline?.milestones.length) throw new Error('Approve a structured delivery plan before defining tasks.')
@@ -414,7 +421,7 @@ export class DeliveryCheckpointAgents {
       this.signal.throwIfAborted()
       if (estimateTextTokens(JSON.stringify(messages.map(({ images: _images, ...message }) => message))) + (this.materials?.images.length ?? 0) * 4096 + 1200 > this.inputBudget) throw new Error('This checkpoint exceeded the selected model context. Choose a model with a larger context and retry.')
       const tools = sections ? [...(readTurns < 14 ? deliveryReadTools : []), ...deliverySectionTools]
-        : turn < 14 && !lengthRetries ? [...deliveryReadTools, ...(extra?.definitions ?? [])] : undefined
+        : turn < 14 && !lengthRetries ? [...(extra?.materialOnly ? [] : deliveryReadTools), ...(extra?.definitions ?? [])] : undefined
       if (this.materials && tools) tools.push(materialTool)
       activity.request++
       await report('model')

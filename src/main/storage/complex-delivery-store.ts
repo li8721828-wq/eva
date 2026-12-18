@@ -10,6 +10,8 @@ import { ImplementationWorktree } from '../services/implementation-worktree'
 import { writeFileAtomicAsync, writeJsonAtomicAsync, writeTextAtomicAsync } from './atomic-file'
 import { DeliveryHistoryStore } from './delivery-history-store'
 import { deliveryIntakeHash, materialDigest, materialListDigest, type DeliveryMaterialInput, type DeliveryMaterialAccess } from '../services/delivery-material-types'
+import { validateNormalizedRequirement, validateSpecification, validateBusinessDsl } from '../services/delivery-contract-schema'
+import { validateAcceptanceSuite } from '../services/delivery-acceptance-suite'
 
 const execFileAsync = promisify(execFile)
 
@@ -56,7 +58,7 @@ async function captureSource(projectPath: string, workingPath: string): Promise<
 export class ComplexDeliveryStore {
   private readonly pending = new Map<string, Promise<ComplexDeliveryRun>>()
 
-  constructor(private readonly userDataPath: string) {}
+  constructor(private readonly userDataPath: string, private readonly options: { legacyFixtures?: boolean } = {}) {}
 
   private snapshotManager() {
     return new ImplementationWorktree(path.join(this.userDataPath, 'complex-delivery-baselines'))
@@ -124,6 +126,38 @@ export class ComplexDeliveryStore {
       const run = JSON.parse(await fs.readFile(file, 'utf8')) as ComplexDeliveryRun
       if (run.workspaceId !== workspaceId || run.id !== id.toLowerCase() || !COMPLEX_DELIVERY_STATUSES.includes(run.status)) {
         throw new Error('The complex delivery record could not be verified.')
+      }
+      if (run.contract !== undefined) {
+        const contract = run.contract
+        if (!contract || ![1, 2].includes(contract.version) || !['normalization', 'specification', 'dsl', 'acceptance-tests', 'formal'].includes(contract.phase)
+          || !['pending', 'running', 'awaiting-answers', 'awaiting-confirmation', 'completed', 'blocked', 'failed', 'stopped', 'interrupted'].includes(contract.state)
+          || !Array.isArray(contract.answers) || contract.answers.length > 1000) throw new Error('Unknown or invalid delivery contract protocol.')
+        for (const answer of contract.answers) {
+          if (!answer || !isUuid(answer.id) || typeof answer.text !== 'string' || answer.text.length > 12000 || typeof answer.questionId !== 'string'
+            || !answer.candidate || !isUuid(answer.candidate.id) || !/^[a-f0-9]{64}$/.test(answer.candidate.sha256)) throw new Error('Invalid saved requirement answer.')
+        }
+        for (const ref of [contract.requirement, contract.specification, contract.dsl, contract.acceptanceSuite]) {
+          if (ref && (!isUuid(ref.id) || !/^[a-f0-9]{64}$/.test(ref.sha256) || !/^[a-f0-9]{64}$/.test(ref.basisSha256)
+            || !ref.review || !['pass', 'revise', 'decision', 'blocked'].includes(ref.review.verdict) || typeof ref.review.summary !== 'string')) throw new Error('Invalid contract publication index.')
+          if (ref?.answerIds && (!Array.isArray(ref.answerIds) || ref.answerIds.length > 1000 || ref.answerIds.some(id => !contract.answers.some(answer => answer.id === id)))) throw new Error('Invalid contract answer provenance.')
+        }
+        if (contract.confirmedRequirement && (!isUuid(contract.confirmedRequirement.id) || !/^[a-f0-9]{64}$/.test(contract.confirmedRequirement.sha256))) throw new Error('Invalid confirmed requirement reference.')
+        if (contract.formal && (!isUuid(contract.formal.id) || !/^[a-f0-9]{64}$/.test(contract.formal.sha256)
+          || !/^[a-f0-9]{64}$/.test(contract.formal.basisSha256) || !['satisfied', 'partial', 'blocked', 'not-required'].includes(contract.formal.status)
+          || !Array.isArray(contract.formal.properties) || contract.formal.properties.length > 10
+          || contract.formal.properties.some(item => !item || typeof item.id !== 'string' || !['proved', 'refuted', 'unsupported', 'inconclusive'].includes(item.status) || typeof item.detail !== 'string' || item.detail.length > 4000))) throw new Error('Invalid formal verification index.')
+        if (contract.requirement) {
+          const materialMetadata: DeliveryMaterialAccess = { manifest: run.materials ?? [], images: [], read: async () => { throw new Error('Metadata validation cannot read material contents.') } }
+          validateNormalizedRequirement(contract.requirement.data, run.requirement, materialMetadata, contract.answers, undefined, { version: contract.version })
+          if (contract.specification) {
+            validateSpecification(contract.specification.data, contract.requirement.data)
+            if (contract.dsl) validateBusinessDsl(contract.dsl.data, contract.specification.data, contract.requirement.data)
+          } else if (contract.dsl) throw new Error('A saved DSL requires a specification.')
+        } else if (contract.specification || contract.dsl || contract.confirmedRequirement) throw new Error('A saved contract requires a normalized requirement.')
+        if (contract.acceptanceSuite) {
+          if (!contract.requirement || !contract.dsl) throw new Error('验收测试缺少完整上游契约。')
+          validateAcceptanceSuite(contract.acceptanceSuite.data, contract.acceptanceSuite.data.recipe, contract.requirement.data, contract.dsl.data)
+        }
       }
       return run
     } catch (error) {
@@ -265,6 +299,7 @@ export class ComplexDeliveryStore {
     const source = await captureSource(projectPath, workingPath)
     source.preflight = await this.preflight(source)
     const run: ComplexDeliveryRun = { id, workspaceId, sourceConversationId, title, requirement, source, status: 'awaiting-analysis', createdAt: Date.now() }
+    if (!this.options.legacyFixtures) run.contract = { version: 2, phase: 'normalization', state: 'pending', answers: [] }
     if (materials.length) {
       run.intakeSha256 = deliveryIntakeHash(materials)
       run.materials = []

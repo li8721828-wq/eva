@@ -1,4 +1,5 @@
 import type { ChatDocumentAttachment, ChatImageAttachment, ChatMessageReference } from './conversation'
+import type { DeliveryContract, DeliveryContractAction, DeliveryFormalReport } from './delivery-contract'
 
 export const COMPLEX_DELIVERY_TITLE_LIMIT = 120
 export const COMPLEX_DELIVERY_REQUIREMENT_LIMIT = 40_000
@@ -36,7 +37,7 @@ export interface ComplexDeliverySummary {
   merged?: boolean
   advancing?: boolean
   queued?: boolean
-  finalizing?: 'acceptance' | 'integration' | 'merge'
+  finalizing?: 'acceptance' | 'integration' | 'merge' | 'contract'
 }
 
 export const COMPLEX_DELIVERY_STATUSES = [
@@ -138,6 +139,7 @@ export interface DeliveryVerificationResult {
   command: string
   snapshot: string
   output: string
+  acceptance?: { suite: DeliveryDocumentRef; cases: Array<{ acceptanceId: string; path: string; testName: string; status: 'passed' | 'failed' | 'missing' | 'skipped'; sourceSha256: string; outputSha256: string }>; sha256: string }
 }
 
 export interface DeliveryExecutedTask {
@@ -166,6 +168,7 @@ export interface DeliveryExecutionProgress {
 }
 
 export interface DeliveryCheckpointCandidate extends DeliveryDocumentRef {
+  contractSha256?: string
   materialsSha256?: string
   evidence: DeliverySourceEvidence[]
   openQuestions: string[]
@@ -203,7 +206,7 @@ export interface DeliveryAgentActivity {
 
 export interface DeliveryAttempt {
   id: string
-  checkpoint: DeliveryCheckpoint | 'acceptance' | 'integration' | 'merge'
+  checkpoint: DeliveryCheckpoint | 'acceptance' | 'integration' | 'merge' | 'contract'
   startedAt: number
   finishedAt?: number
   status: 'running' | 'completed' | 'failed' | 'stopped' | 'interrupted'
@@ -244,14 +247,16 @@ export interface RunDeliveryAnalysisInput {
   sourceChoice?: { mode: 'commit' | 'worktree' | 'refresh'; fingerprint: string }
   recovery?: 'review' | 'verify' | 'revise'
   repairTaskIds?: string[]
+  contractAction?: DeliveryContractAction
 }
 
 export interface DeliveryAcceptanceBasis extends DeliveryDocumentRef {
   patchSha256: string
+  formalSha256?: string
 }
 
 export type DeliveryAcceptanceVerdict =
-  | { outcome: 'accepted'; confirmedIds: string[] }
+  | { outcome: 'accepted'; confirmedIds: string[]; acknowledgedUnprovedIds?: string[] }
   | { outcome: 'implementation' | 'business'; reason: string }
 
 export interface DeliveryAcceptanceInput {
@@ -268,6 +273,7 @@ export interface DeliveryAcceptanceDecision {
 }
 
 export interface DeliveryIntegrationCheck {
+  formalReport?: DeliveryFormalReport
   acceptanceId: string
   status: 'checking' | 'passed' | 'conflict' | 'failed' | 'blocked' | 'stale' | 'interrupted'
   branch: string
@@ -276,6 +282,7 @@ export interface DeliveryIntegrationCheck {
   appliedTree?: string
   verification?: DeliveryVerificationResult
   error?: string
+  formalSha256?: string
 }
 
 export interface DeliveryMergeInput {
@@ -296,9 +303,11 @@ export interface DeliveryMergeReceipt {
   verification: DeliveryVerificationResult
   requestedAt: number
   mergedAt?: number
+  formalSha256?: string
 }
 
 export interface ComplexDeliveryRun extends ComplexDeliverySummary {
+  contract?: DeliveryContract
   workspaceId: string
   sourceConversationId: string
   requirement: string
